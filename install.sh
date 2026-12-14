@@ -94,7 +94,7 @@ usage() {
   # هاست cPanel فقط کرون:
   ./install.sh --cron-mode
   # ارتقا از زیپ جدید:
-  ./install.sh update --zip mashti-bot-3.4.1.zip
+  ./install.sh update --zip mashti-bot-3.4.2.zip
 EOF
 }
 
@@ -330,9 +330,17 @@ sudo_reexec() {
     warn "sudo تأیید نشد."
     return 1
   fi
-  local preserve="BOT_TOKEN,TELEGRAM_BOT_TOKEN,ADMIN_IDS,ADMIN_TELEGRAM_IDS,BRAND_NAME,INSTALL_DIR,MODE,PYTHON_BIN,SYSTEMD_UNIT_DIR,MASHTI_CRONTAB_FILE,MASHTI_SERVICE_NAME,MASHTI_SERVICE_USER,MASHTI_OS_RELEASE,MASHTI_SYSTEMD_RUNNING,MASHTI_UID_OVERRIDE"
+  local preserve="BOT_TOKEN,TELEGRAM_BOT_TOKEN,ADMIN_IDS,ADMIN_TELEGRAM_IDS,BRAND_NAME,INSTALL_DIR,MODE,PYTHON_BIN,SYSTEMD_UNIT_DIR,MASHTI_CRONTAB_FILE,MASHTI_SERVICE_NAME,MASHTI_SERVICE_USER,MASHTI_OS_RELEASE,MASHTI_SYSTEMD_RUNNING,MASHTI_UID_OVERRIDE,MASHTI_NO_SUDO,MASHTI_TEST_MODE"
+  # در حالت تست (MASHTI_TEST_MODE=1) مسیر استاب‌ها و HOME هم حفظ می‌شود تا
+  # sudo با secure_path آن‌ها را گم نکند و تست‌ها هرگز apt/systemctl واقعی نزنند.
+  local -a extra_env=()
+  if [ "${MASHTI_TEST_MODE:-0}" = "1" ]; then
+    extra_env+=("PATH=$PATH" "HOME=$HOME" "MASHTI_TEST_MODE=1")
+    [ -n "${STUB_LOG:-}" ] && extra_env+=("STUB_LOG=$STUB_LOG")
+  fi
   MASHTI_REEXEC=1 sudo --preserve-env="$preserve" \
-    env MASHTI_REEXEC=1 bash "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" "${ORIG_ARGS[@]}"
+    env MASHTI_REEXEC=1 "${extra_env[@]}" \
+    bash "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" "${ORIG_ARGS[@]}"
   exit $?
 }
 
@@ -706,7 +714,8 @@ systemd_install() { # systemd_install DIR PYTHON ; برمی‌گرداند 0 م�
         || warn "ساخت کاربر $SERVICE_USER ممکن نشد؛ سرویس با root اجرا می‌شود."
     fi
     if id "$SERVICE_USER" >/dev/null 2>&1; then
-      chown -R "$SERVICE_USER" "$dir" 2>/dev/null || true
+      # در حالت تست مالکیت عوض نمی‌شود تا پاک‌سازی پوشه موقت روی CI ممکن بماند
+      [ "${MASHTI_TEST_MODE:-0}" = "1" ] || chown -R "$SERVICE_USER" "$dir" 2>/dev/null || true
       chmod 600 "$dir/.env" 2>/dev/null || true
     fi
   fi

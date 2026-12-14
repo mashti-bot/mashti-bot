@@ -5,6 +5,8 @@ stubs live in a temp dir prepended to PATH and only log + simulate.
 Fake token only.
 """
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,11 +53,29 @@ class VpsInstallTests(unittest.TestCase):
             "SYSTEMD_UNIT_DIR": str(self.unit_dir),
             "PATH": f"{self.stub}:{os.environ['PATH']}",
             "STUB_LOG": str(self.log),
+            # Hermetic on non-root CI runners: simulate root so install.sh
+            # never re-execs through real sudo (which would reset PATH via
+            # secure_path and run real apt/systemctl). Tests that exercise
+            # sudo/user fallback override MASHTI_UID_OVERRIDE explicitly.
+            "MASHTI_UID_OVERRIDE": "0",
+            "MASHTI_TEST_MODE": "1",
         }
         self._systemctl_stub()
+        self._identity_stubs()
 
     def tearDown(self):
-        self.tmp.cleanup()
+        # Best-effort: restore write perms before deleting so a restrictive
+        # .env/dir mode can never fail cleanup on a non-root runner.
+        def _fix(func, path, _exc):
+            try:
+                os.chmod(path, stat.S_IRWXU)
+                func(path)
+            except OSError:
+                pass
+        try:
+            self.tmp.cleanup()
+        except OSError:
+            shutil.rmtree(self.base, onerror=_fix)
 
     # ---------- stubs ----------
     def _write_stub(self, name, body):
@@ -95,6 +115,21 @@ esac
 exit 0
 ''')
 
+    def _identity_stubs(self):
+        # useradd/id/chown are always stubbed: no real user is created and
+        # ownership never changes, so tmp cleanup works as any user.
+        self._write_stub("useradd", f"""
+echo "useradd $*" >> "$STUB_LOG"
+touch "{self.base}/user-exists"
+exit 0
+""")
+        self._write_stub("id", f"""
+if [ "${{1:-}}" = "-u" ]; then echo "${{MASHTI_UID_OVERRIDE:-0}}"; exit 0; fi
+if [ -f "{self.base}/user-exists" ]; then echo "uid=999($1) gid=999($1)"; exit 0; fi
+exit 1
+""")
+        self._write_stub("chown", 'echo "chown $*" >> "$STUB_LOG"\nexit 0\n')
+
     def _sudo_stub(self):
         self._write_stub("sudo", '''
 echo "sudo $*" >> "$STUB_LOG"
@@ -103,16 +138,6 @@ while [ $# -gt 0 ]; do
   case "$1" in --preserve-env=*) shift ;; *) break ;; esac
 done
 exec env MASHTI_UID_OVERRIDE=0 "$@"
-''')
-        self._write_stub("useradd", f'''
-echo "useradd $*" >> "$STUB_LOG"
-touch "{self.base}/user-exists"
-exit 0
-''')
-        self._write_stub("id", f'''
-if [ "${{1:-}}" = "-u" ]; then echo "${{MASHTI_UID_OVERRIDE:-0}}"; exit 0; fi
-if [ -f "{self.base}/user-exists" ]; then echo "uid=999($1) gid=999($1)"; exit 0; fi
-exec /usr/bin/id "$@"
 ''')
 
     def log_text(self):
@@ -182,6 +207,9 @@ exec /usr/bin/id "$@"
         log = self.log_text()
         self.assertIn("sudo -v", log)
         self.assertIn("--preserve-env=", log)
+        # stub PATH survives the sudo re-exec (test mode), so the systemctl
+        # below is the stub, never the real one
+        self.assertIn(f"PATH={self.stub}:", log)
         self.assertNotIn(FAKE_TOKEN, log)  # token only via environment
         self.assertNotIn(FAKE_TOKEN, r.stdout + r.stderr)
         unit = (self.unit_dir / "mashti-bot.service").read_text(

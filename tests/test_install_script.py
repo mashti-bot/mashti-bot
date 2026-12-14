@@ -5,6 +5,7 @@ are redirected to temp files via MASHTI_CRONTAB_FILE / SYSTEMD_UNIT_DIR
 so no real cron/systemd/host state is touched and no network is used.
 """
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -20,9 +21,12 @@ FAKE_TOKEN = "123456789:FAKE-TOKEN-NOT-REAL-FAKE-TOKEN-NO"
 def run_install(args, env_extra=None, cwd=None):
     env = dict(os.environ)
     # isolate from any real credentials in the developer environment
-    for key in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "ADMIN_IDS",
-                "ADMIN_TELEGRAM_IDS", "BRAND_NAME", "INSTALL_DIR", "MODE"):
-        env.pop(key, None)
+    for key in list(env):
+        if key.startswith("MASHTI_") or key in (
+                "BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "ADMIN_IDS",
+                "ADMIN_TELEGRAM_IDS", "BRAND_NAME", "INSTALL_DIR", "MODE",
+                "PYTHON_BIN", "SYSTEMD_UNIT_DIR"):
+            env.pop(key, None)
     env.update(env_extra or {})
     return subprocess.run(
         ["bash", str(INSTALL)] + args,
@@ -44,7 +48,16 @@ class InstallScriptTests(unittest.TestCase):
         }
 
     def tearDown(self):
-        self.tmp.cleanup()
+        def _fix(func, path, _exc):
+            try:
+                os.chmod(path, stat.S_IRWXU)
+                func(path)
+            except OSError:
+                pass
+        try:
+            self.tmp.cleanup()
+        except OSError:
+            shutil.rmtree(self.base, onerror=_fix)
 
     def install_shared(self, extra_args=(), env=None):
         return run_install(
@@ -161,7 +174,9 @@ class InstallScriptTests(unittest.TestCase):
 
     def test_systemd_mode_writes_unit_no_start(self):
         unit_dir = self.base / "systemd"
-        env = dict(self.env, SYSTEMD_UNIT_DIR=str(unit_dir))
+        # simulate root + test mode: no real sudo re-exec on CI runners
+        env = dict(self.env, SYSTEMD_UNIT_DIR=str(unit_dir),
+                   MASHTI_UID_OVERRIDE="0", MASHTI_TEST_MODE="1")
         r = run_install(["--mode", "systemd", "--dir", str(self.dir),
                          "--yes", "--no-start"], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
