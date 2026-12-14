@@ -1,0 +1,13 @@
+# Normalize line endings; shell/python must stay LF or install.sh breaks on Linux.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+# Keep `git archive` source tarballs lean (tests/CI not needed to run the bot).
+.github export-ignore
+tests export-ignore

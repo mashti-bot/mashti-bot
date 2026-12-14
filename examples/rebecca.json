@@ -1,0 +1,55 @@
+{
+  "base_url": "https://panel.example.com",
+  "auth": {
+    "type": "api_key",
+    "header": "X-API-Key",
+    "secret_ref": "API_KEY"
+  },
+  "endpoints": {
+    "create": {
+      "method": "POST",
+      "path": "/api/users",
+      "body": {
+        "username": "{username}",
+        "data_limit": "{data_limit_bytes}",
+        "expire": "{expire_ts}",
+        "note": "{note}"
+      }
+    },
+    "get": {
+      "method": "GET",
+      "path": "/api/users/{username}"
+    },
+    "modify": {
+      "method": "PUT",
+      "path": "/api/users/{username}",
+      "body": {
+        "data_limit": "{data_limit_bytes}",
+        "expire": "{expire_ts}",
+        "enabled": "{enable}"
+      }
+    },
+    "delete": {
+      "method": "DELETE",
+      "path": "/api/users/{username}"
+    },
+    "reset": {
+      "method": "POST",
+      "path": "/api/users/{username}/reset"
+    },
+    "test": {
+      "method": "GET",
+      "path": "/api/health"
+    }
+  },
+  "response": {
+    "subscription_url": "data.subscription_url",
+    "used_traffic": "data.used_traffic",
+    "data_limit": "data.data_limit",
+    "expire": "data.expire",
+    "status": "data.status",
+    "external_id": "data.id",
+    "username": "data.username"
+  },
+  "_note": "قالب شروع برای Rebecca: API عمومی این پنل به‌طور کامل مستند نشده؛ مسیرها/فیلدها را از مستندات نسخه خودتان بگیرید و قبل از فروش تست زنده بگیرید."
+}

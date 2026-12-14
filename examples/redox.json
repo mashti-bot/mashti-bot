@@ -1,0 +1,26 @@
+{
+  "_note": "پیکربندی نمونه پنل ردوکس (Redox) — دستور سفارشی نیست؛ در پنل مدیریت ربات نوع «ردوکس (Redox)» را انتخاب کنید و فقط نام و کلید API را بدهید، آدرس پایه خودکار همین مقدار می‌شود. کلید API (sk_live_...) را هرگز در این فایل ننویسید: یا از پنل مدیریت ربات واردش کنید (ماسک‌شده نمایش داده می‌شود) یا در .env با نام PANEL_REDOX_TOKEN بگذارید (با cred_ref دیگر: PANEL_<REF>_TOKEN). گزینه‌های اختیاری options: proto یکی از both|xray|wireguard|openvpn|dns، channels فهرستی از xray|wireguard|openvpn|dns (بر proto مقدم است)، dns بولین، tg_proxy_visible بولین، device_limit بین ۱ تا ۵، expiry_hours ساعت اضافه انقضا. مستندات: https://su.randomatic.ir/api/documention — قبل از فروش با کلید واقعی تست زنده بگیرید. از v3.3.0 فروش پلن نامحدود/پروکسی تلگرام ردوکس در ربات فعال است: در مدیریت پلن با قالب «نام | unlimited | دستگاه | روز | قیمت | دسته | شماره پنل ردوکس» یا «نام | proxy | گیگ | روز | قیمت | دسته | شماره پنل ردوکس» بسازید؛ قیمت را خودتان تعیین کنید.",
+  "base_url": "https://su.randomatic.ir/api/v1",
+  "cred_ref": "REDOX",
+  "name": "ردوکس",
+  "options": {
+    "proto": "both"
+  },
+  "type": "redox",
+  "_example_plans_inactive": [
+    {
+      "kind": "unlimited",
+      "devices": 2,
+      "days": 30,
+      "price_toman": "قیمت را مدیر در پنل مدیریت تعیین می‌کند",
+      "active": false
+    },
+    {
+      "kind": "proxy",
+      "gb": 5,
+      "days": 30,
+      "price_toman": "قیمت را مدیر در پنل مدیریت تعیین می‌کند",
+      "active": false
+    }
+  ]
+}

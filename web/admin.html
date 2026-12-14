@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پنل مدیریت وب</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1 id="brand">🛠 پنل مدیریت وب</h1>
+      <div class="sub">مشتی‌بات — فاز ۲</div>
+    </div>
+    <button class="btn ghost small hidden" id="logout">خروج</button>
+  </header>
+
+  <div id="login-view" class="card hidden" style="max-width:420px;margin:40px auto">
+    <h3>ورود مدیریت</h3>
+    <label>رمز عبور پنل وب</label>
+    <input id="login-password" type="password" autocomplete="current-password">
+    <button class="btn block" id="login-btn">ورود</button>
+    <div class="muted small" id="login-note"></div>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <nav class="tabs" id="tabs">
+      <button data-tab="stats" class="active">📊 آمار</button>
+      <button data-tab="receipts">🧾 رسیدها</button>
+      <button data-tab="users">👥 کاربران</button>
+      <button data-tab="orders">🛒 سفارش‌ها</button>
+      <button data-tab="plans">📦 پلن‌ها</button>
+      <button data-tab="settings">⚙️ تنظیمات</button>
+      <button data-tab="panels">🖥 پنل‌ها</button>
+      <button data-tab="broadcast">📣 پیام همگانی</button>
+    </nav>
+    <main id="view"><div class="card muted">در حال بارگذاری…</div></main>
+  </div>
+</div>
+<div id="toast-root"></div>
+
+<script>
+"use strict";
+let csrf = "", currentTab = "stats";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (n) => Number(n || 0).toLocaleString("fa-IR") + " تومان";
+const fmtDate = (ts) => ts ? new Date(ts * 1000).toLocaleString("fa-IR") : "—";
+const STATUS_FA = {
+  awaiting_receipt: "در انتظار رسید", pending_review: "در انتظار بررسی",
+  provisioning: "در حال تحویل", completed: "تکمیل‌شده", rejected: "ردشده",
+  provision_failed: "خطای تحویل", reserved: "رزرو",
+};
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "toast"; el.textContent = msg;
+  $("#toast-root").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+async function api(path, options = {}) {
+  const headers = {};
+  if (options.body) headers["Content-Type"] = "application/json";
+  if (options.method && options.method !== "GET") headers["X-CSRF-Token"] = csrf;
+  const res = await fetch(path, {
+    method: options.method || "GET", headers, credentials: "same-origin",
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== "/api/admin/login") showLogin();
+  if (!res.ok) throw new Error(data.error || "خطای سرور");
+  return data;
+}
+const post = (path, body = {}) => api(path, {method: "POST", body});
+
+function showLogin(note) {
+  $("#login-view").classList.remove("hidden");
+  $("#app-view").classList.add("hidden");
+  $("#logout").classList.add("hidden");
+  if (note) $("#login-note").textContent = note;
+}
+function showApp() {
+  $("#login-view").classList.add("hidden");
+  $("#app-view").classList.remove("hidden");
+  $("#logout").classList.remove("hidden");
+  render(currentTab);
+}
+
+$("#login-btn").addEventListener("click", async () => {
+  try {
+    const data = await post("/api/admin/login",
+      {password: $("#login-password").value});
+    csrf = data.csrf_token;
+    $("#login-password").value = "";
+    showApp();
+  } catch (e) { toast("⚠️ " + e.message); }
+});
+$("#login-password").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#login-btn").click();
+});
+$("#logout").addEventListener("click", async () => {
+  try { await post("/api/admin/logout"); } catch (e) { /* session gone anyway */ }
+  csrf = ""; showLogin();
+});
+document.querySelectorAll("#tabs button").forEach((b) =>
+  b.addEventListener("click", () => render(b.dataset.tab)));
+
+async function render(tab) {
+  currentTab = tab;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === tab));
+  const main = $("#view");
+  main.innerHTML = '<div class="card muted">در حال بارگذاری…</div>';
+  try {
+    main.innerHTML = await VIEWS[tab]();
+    if (BIND[tab]) BIND[tab]();
+  } catch (e) {
+    main.innerHTML = '<div class="card notice">⚠️ ' + esc(e.message) + "</div>";
+  }
+}
+
+const VIEWS = {
+  async stats() {
+    const s = await api("/api/admin/stats");
+    if (s.brand) $("#brand").textContent = "🛠 پنل مدیریت " + s.brand;
+    const cell = (num, lbl) =>
+      '<div class="card stat"><div class="num">' + num +
+      '</div><div class="lbl">' + lbl + "</div></div>";
+    return '<div class="grid stats">' +
+      cell(s.users, "کاربران") + cell(s.orders, "سفارش‌ها") +
+      cell(s.services, "سرویس‌ها") + cell(s.agents, "نماینده‌ها") +
+      cell(s.pending, "رسید در انتظار بررسی") +
+      cell(s.provision_failed, "خطای تحویل") +
+      cell(fmt(s.revenue), "درآمد تکمیل‌شده") +
+      cell(fmt(s.wallet_total), "مجموع موجودی کیف پول‌ها") + "</div>";
+  },
+
+  async receipts() {
+    const {receipts} = await api("/api/admin/receipts");
+    if (!receipts.length) return '<div class="card muted">رسید در انتظاری نیست. ✅</div>';
+    return receipts.map((o) =>
+      '<div class="card"><div class="row between"><b>🧾 سفارش #' + o.id +
+      " • " + esc(o.kind) + '</b><span class="badge warn">' +
+      esc(STATUS_FA[o.status] || o.status) + "</span></div>" +
+      '<div class="muted small">کاربر: <span class="mono">' + o.tg_id +
+      "</span> • مبلغ: " + fmt(o.amount) + " • ۴ رقم آخر: " +
+      esc(o.card_last4 || "—") + " • " + fmtDate(o.created_at) +
+      (o.has_receipt_photo ? " • عکس رسید در ربات موجود است" : "") +
+      (o.last_error ? '<br>خطا: ' + esc(o.last_error) : "") + "</div>" +
+      '<div class="row" style="margin-top:8px">' +
+      '<button class="btn ok small" data-approve="' + o.id + '">✅ تأیید و تحویل</button>' +
+      '<button class="btn danger small" data-reject="' + o.id + '">❌ رد</button>' +
+      "</div></div>").join("");
+  },
+
+  async users() {
+    return '<div class="card"><div class="row">' +
+      '<input id="user-q" placeholder="جستجو: آیدی، یوزرنیم یا نام سرویس" style="flex:1;margin:0">' +
+      '<button class="btn" id="user-search">جستجو</button></div></div>' +
+      '<div id="users-list"></div>';
+  },
+
+  async orders() {
+    const opts = ["", ...Object.keys(STATUS_FA)].map((s) =>
+      '<option value="' + s + '">' + (s ? STATUS_FA[s] : "همه وضعیت‌ها") +
+      "</option>").join("");
+    return '<div class="card"><label>فیلتر وضعیت</label>' +
+      '<select id="order-status">' + opts + "</select></div>" +
+      '<div id="orders-list"></div>';
+  },
+
+  async plans() {
+    const {plans} = await api("/api/admin/plans");
+    const rows = plans.map((p) =>
+      "<tr><td>" + p.id + "</td><td>" + esc(p.name) + "</td><td>" + p.gb +
+      " گیگ</td><td>" + p.days + " روز</td><td>" + fmt(p.price) + "</td><td>" +
+      esc(p.category) + "</td><td>" + p.panel_id + "</td><td>" +
+      (p.active ? "✅" : "⛔") + '</td><td><div class="row">' +
+      '<button class="btn ghost small" data-plan-edit="' + p.id + '">ویرایش</button>' +
+      '<button class="btn danger small" data-plan-del="' + p.id + '">حذف</button>' +
+      "</div></td></tr>").join("");
+    return '<div class="card"><div class="table-scroll"><table><thead><tr>' +
+      "<th>#</th><th>نام</th><th>حجم</th><th>مدت</th><th>قیمت</th><th>دسته</th>" +
+      "<th>پنل</th><th>فعال</th><th></th></tr></thead><tbody>" + rows +
+      "</tbody></table></div></div>" +
+      '<div class="card"><h3 id="plan-form-title">➕ پلن جدید</h3>' +
+      '<input type="hidden" id="pf-id">' +
+      "<label>نام</label><input id='pf-name'>" +
+      '<div class="row"><div style="flex:1"><label>حجم (گیگ)</label>' +
+      "<input id='pf-gb' type='number' step='any'></div>" +
+      '<div style="flex:1"><label>مدت (روز)</label>' +
+      "<input id='pf-days' type='number'></div>" +
+      '<div style="flex:1"><label>قیمت (تومان)</label>' +
+      "<input id='pf-price' type='number'></div></div>" +
+      '<div class="row"><div style="flex:1"><label>قیمت دلاری (اختیاری)</label>' +
+      "<input id='pf-usd' type='number' step='any'></div>" +
+      '<div style="flex:1"><label>دسته‌بندی</label><input id="pf-category" value="عمومی"></div>' +
+      '<div style="flex:1"><label>شناسه پنل</label><input id="pf-panel" type="number" value="1"></div>' +
+      '<div style="flex:1"><label>ترتیب نمایش</label><input id="pf-sort" type="number" value="0"></div></div>' +
+      '<label><input type="checkbox" id="pf-active" checked style="width:auto"> فعال</label><br>' +
+      '<button class="btn" id="pf-save">ذخیره پلن</button> ' +
+      '<button class="btn ghost hidden" id="pf-cancel">لغو ویرایش</button></div>' +
+      '<script type="application/json" id="plans-data">' +
+      JSON.stringify(plans).replace(/</g, "\\u003c") + "<\/script>";
+  },
+
+  async settings() {
+    const {groups} = await api("/api/admin/settings");
+    return groups.map((g) =>
+      '<div class="card"><h3>' + esc(g.label) + "</h3>" +
+      g.settings.map((s) => {
+        const input = s.kind === "toggle"
+          ? '<select id="set-' + s.key + '"><option value="1"' +
+            (s.value === "1" ? " selected" : "") + '>روشن</option>' +
+            '<option value="0"' + (s.value === "0" ? " selected" : "") +
+            ">خاموش</option></select>"
+          : s.secret
+            ? '<input id="set-' + s.key + '" type="password" autocomplete="off" ' +
+              'placeholder="' + esc(s.value) + ' — برای تغییر، مقدار جدید را بنویسید">'
+            : '<input id="set-' + s.key + '" value="' + esc(s.value) + '">';
+        return "<label>" + esc(s.label) + ' <span class="mono muted">(' +
+          s.key + ")</span></label>" + input +
+          '<button class="btn ghost small" data-setting="' + s.key +
+          '" data-secret="' + (s.secret ? "1" : "") + '">ذخیره</button><hr style="border-color:var(--border)">';
+      }).join("") + "</div>").join("");
+  },
+
+  async panels() {
+    const {panels} = await api("/api/admin/panels");
+    if (!panels.length) return '<div class="card muted">پنلی ثبت نشده است.</div>';
+    return panels.map((p) =>
+      '<div class="card"><div class="row between"><b>🖥 ' + esc(p.name) +
+      " (" + esc(p.type) + ')</b><span class="badge ' +
+      (p.active ? "ok" : "danger") + '">' + (p.active ? "فعال" : "غیرفعال") +
+      '</span></div><div class="muted small">آدرس: <span class="mono">' +
+      esc(p.base_url || "—") + "</span><br>نام کاربری: " +
+      esc(p.username || "—") + " • رمز: " + esc(p.password) +
+      " • توکن: " + esc(p.token) + " • کلید API: " + esc(p.api_key) +
+      "<br>سلامت: " + (p.last_health_ok === null ? "نامشخص"
+        : p.last_health_ok ? "✅" : "🚨") +
+      (p.last_health ? " (" + fmtDate(p.last_health) + ")" : "") +
+      '</div><div class="muted small">ویرایش پنل‌ها از پنل مدیریت داخل ربات انجام می‌شود.</div></div>'
+    ).join("");
+  },
+
+  async broadcast() {
+    return '<div class="card"><h3>📣 پیام همگانی</h3>' +
+      "<label>متن پیام</label><textarea id='bc-text'></textarea>" +
+      "<label>گیرندگان</label><select id='bc-segment'>" +
+      '<option value="all">همه کاربران</option>' +
+      '<option value="agents">فقط نماینده‌ها</option></select>' +
+      '<button class="btn" id="bc-send">ارسال</button>' +
+      '<div class="muted small">ارسال هم‌زمان انجام می‌شود؛ برای تعداد کاربر زیاد کمی طول می‌کشد.</div></div>';
+  },
+};
+
+async function loadUsers(q) {
+  const {users} = await api("/api/admin/users?limit=100" +
+    (q ? "&q=" + encodeURIComponent(q) : ""));
+  $("#users-list").innerHTML = users.length
+    ? '<div class="card"><div class="table-scroll"><table><thead><tr>' +
+      "<th>آیدی</th><th>یوزرنیم</th><th>کیف پول</th><th>تخفیف</th><th>وضعیت</th><th></th>" +
+      "</tr></thead><tbody>" + users.map((u) =>
+        '<tr><td class="mono">' + u.tg_id + "</td><td>@" + esc(u.username || "-") +
+        "<br>" + esc(u.first_name) + "</td><td>" + fmt(u.wallet) + "</td><td>" +
+        u.discount_percent + "٪" + (u.is_agent ? " 👑" : "") + "</td><td>" +
+        (u.banned ? "مسدود ⛔" : "فعال ✅") + '</td><td><div class="row">' +
+        '<button class="btn ghost small" data-wallet="' + u.tg_id + '">💰 کیف پول</button>' +
+        '<button class="btn ' + (u.banned ? "ok" : "danger") + ' small" data-ban="' +
+        u.tg_id + '" data-banned="' + (u.banned ? "1" : "") + '">' +
+        (u.banned ? "رفع مسدودی" : "مسدود") + "</button></div></td></tr>").join("") +
+      "</tbody></table></div></div>"
+    : '<div class="card muted">کاربری پیدا نشد.</div>';
+  document.querySelectorAll("[data-wallet]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const amount = prompt("مبلغ تغییر کیف پول (تومان؛ منفی = کسر):");
+      if (!amount) return;
+      try {
+        const r = await post("/api/admin/users/" + b.dataset.wallet + "/wallet",
+          {amount: Number(amount), reason: "تنظیم از پنل وب"});
+        toast("✅ موجودی جدید: " + fmt(r.wallet));
+        loadUsers($("#user-q").value);
+      } catch (e) { toast("⚠️ " + e.message); }
+    }));
+  document.querySelectorAll("[data-ban]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      try {
+        await post("/api/admin/users/" + b.dataset.ban + "/ban",
+          {banned: !b.dataset.banned});
+        toast("✅ انجام شد."); loadUsers($("#user-q").value);
+      } catch (e) { toast("⚠️ " + e.message); }
+    }));
+}
+
+async function loadOrders(status) {
+  const {orders} = await api("/api/admin/orders?limit=100" +
+    (status ? "&status=" + encodeURIComponent(status) : ""));
+  $("#orders-list").innerHTML = orders.length
+    ? '<div class="card"><div class="table-scroll"><table><thead><tr>' +
+      "<th>#</th><th>کاربر</th><th>نوع</th><th>مبلغ</th><th>وضعیت</th><th>پرداخت</th><th>تاریخ</th>" +
+      "</tr></thead><tbody>" + orders.map((o) =>
+        "<tr><td>" + o.id + '</td><td class="mono">' + o.tg_id + "</td><td>" +
+        esc(o.kind) + "</td><td>" + fmt(o.amount) + "</td><td>" +
+        esc(STATUS_FA[o.status] || o.status) + "</td><td>" + esc(o.paid_via) +
+        "</td><td>" + fmtDate(o.created_at) + "</td></tr>").join("") +
+      "</tbody></table></div></div>"
+    : '<div class="card muted">سفارشی نیست.</div>';
+}
+
+const BIND = {
+  receipts() {
+    document.querySelectorAll("[data-approve]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const r = await post("/api/admin/receipts/" + b.dataset.approve + "/approve");
+          toast((r.ok ? "✅ " : "⚠️ ") + (r.message || ""));
+        } catch (e) { toast("⚠️ " + e.message); }
+        render("receipts");
+      }));
+    document.querySelectorAll("[data-reject]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (!confirm("این رسید رد شود؟")) return;
+        try { await post("/api/admin/receipts/" + b.dataset.reject + "/reject"); toast("رد شد."); }
+        catch (e) { toast("⚠️ " + e.message); }
+        render("receipts");
+      }));
+  },
+  users() {
+    loadUsers("");
+    $("#user-search").addEventListener("click", () => loadUsers($("#user-q").value));
+    $("#user-q").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadUsers($("#user-q").value);
+    });
+  },
+  orders() {
+    loadOrders("");
+    $("#order-status").addEventListener("change", (e) => loadOrders(e.target.value));
+  },
+  plans() {
+    const plans = JSON.parse($("#plans-data").textContent);
+    const fill = (p) => {
+      $("#pf-id").value = p ? p.id : "";
+      $("#pf-name").value = p ? p.name : "";
+      $("#pf-gb").value = p ? p.gb : "";
+      $("#pf-days").value = p ? p.days : "";
+      $("#pf-price").value = p ? p.price : "";
+      $("#pf-usd").value = p && p.price_usd != null ? p.price_usd : "";
+      $("#pf-category").value = p ? p.category : "عمومی";
+      $("#pf-panel").value = p ? p.panel_id : 1;
+      $("#pf-sort").value = p ? p.sort : 0;
+      $("#pf-active").checked = p ? p.active : true;
+      $("#plan-form-title").textContent = p ? "✏️ ویرایش پلن #" + p.id : "➕ پلن جدید";
+      $("#pf-cancel").classList.toggle("hidden", !p);
+    };
+    document.querySelectorAll("[data-plan-edit]").forEach((b) =>
+      b.addEventListener("click", () =>
+        fill(plans.find((p) => p.id === Number(b.dataset.planEdit)))));
+    document.querySelectorAll("[data-plan-del]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (!confirm("این پلن حذف شود؟")) return;
+        try { await post("/api/admin/plans/" + b.dataset.planDel + "/delete"); toast("حذف شد."); }
+        catch (e) { toast("⚠️ " + e.message); }
+        render("plans");
+      }));
+    $("#pf-cancel").addEventListener("click", () => fill(null));
+    $("#pf-save").addEventListener("click", async () => {
+      const body = {
+        name: $("#pf-name").value, gb: Number($("#pf-gb").value),
+        days: Number($("#pf-days").value), price: Number($("#pf-price").value),
+        price_usd: $("#pf-usd").value === "" ? null : Number($("#pf-usd").value),
+        category: $("#pf-category").value, panel_id: Number($("#pf-panel").value),
+        sort: Number($("#pf-sort").value || 0), active: $("#pf-active").checked,
+      };
+      const id = $("#pf-id").value;
+      try {
+        await post(id ? "/api/admin/plans/" + id : "/api/admin/plans", body);
+        toast("✅ پلن ذخیره شد."); render("plans");
+      } catch (e) { toast("⚠️ " + e.message); }
+    });
+  },
+  settings() {
+    document.querySelectorAll("[data-setting]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const input = $("#set-" + b.dataset.setting);
+        if (b.dataset.secret && !input.value) {
+          toast("برای تغییر، مقدار جدید را بنویسید (خالی = بدون تغییر).");
+          return;
+        }
+        try {
+          await post("/api/admin/settings",
+            {key: b.dataset.setting, value: input.value});
+          toast("✅ ذخیره شد.");
+          if (b.dataset.secret) render("settings");
+        } catch (e) { toast("⚠️ " + e.message); }
+      }));
+  },
+  broadcast() {
+    $("#bc-send").addEventListener("click", async (e) => {
+      const text = $("#bc-text").value.trim();
+      if (!text) return toast("متن پیام خالی است.");
+      if (!confirm("پیام برای گیرندگان انتخاب‌شده ارسال شود؟")) return;
+      e.target.disabled = true;
+      try {
+        const r = await post("/api/admin/broadcast",
+          {text, segment: $("#bc-segment").value});
+        toast("✅ ارسال شد: " + r.sent + " | ناموفق: " + r.failed);
+        $("#bc-text").value = "";
+      } catch (err) { toast("⚠️ " + err.message); }
+      e.target.disabled = false;
+    });
+  },
+};
+
+(async function init() {
+  try {
+    const s = await api("/api/admin/session");
+    if (!s.admin_enabled) return showLogin(
+      "ورود وب مدیریت غیرفعال است؛ WEB_ADMIN_PASSWORD را در .env تنظیم و webapp را دوباره اجرا کنید.");
+    if (s.authenticated) { csrf = s.csrf_token; showApp(); }
+    else showLogin();
+  } catch (e) { showLogin("⚠️ " + e.message); }
+})();
+</script>
+</body>
+</html>

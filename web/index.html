@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>فروشگاه اشتراک</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1 id="brand">فروشگاه اشتراک</h1>
+      <div class="sub" id="hello">در حال بارگذاری…</div>
+    </div>
+    <span class="badge" id="wallet-badge">💳 —</span>
+  </header>
+  <div id="notice"></div>
+  <main id="view"><div class="card muted">در حال بارگذاری…</div></main>
+</div>
+
+<nav class="bottom" id="bottom-nav">
+  <button data-view="plans" class="active">🛒 خرید</button>
+  <button data-view="services">📦 سرویس‌ها</button>
+  <button data-view="wallet">💳 کیف پول</button>
+  <button data-view="orders">🧾 سفارش‌ها</button>
+</nav>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+
+<script>
+"use strict";
+const tg = (window.Telegram && window.Telegram.WebApp) || null;
+if (tg) { tg.ready(); tg.expand(); }
+const initData = tg ? tg.initData : "";
+let me = null, plans = [], currentView = "plans";
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (n) => Number(n || 0).toLocaleString("fa-IR") + " تومان";
+const fmtDate = (ts) => ts ? new Date(ts * 1000).toLocaleDateString("fa-IR") : "—";
+const STATUS_FA = {
+  awaiting_receipt: ["در انتظار رسید", "warn"], pending_review: ["در انتظار بررسی", "warn"],
+  provisioning: ["در حال تحویل", "warn"], completed: ["تکمیل‌شده", "ok"],
+  rejected: ["ردشده", "danger"], provision_failed: ["خطای تحویل", "danger"],
+  reserved: ["رزرو", ""],
+};
+const KIND_FA = {buy: "خرید سرویس", wallet_topup: "شارژ کیف پول", renew: "تمدید",
+  extra: "حجم اضافه", extra_time: "زمان اضافه", test: "اکانت تست", reserve: "رزرو"};
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "toast"; el.textContent = msg;
+  $("#toast-root").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    method: options.method || "GET",
+    headers: Object.assign({"X-Telegram-Init-Data": initData},
+      options.body ? {"Content-Type": "application/json"} : {}),
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "خطای سرور");
+  return data;
+}
+
+async function loadMe() {
+  me = await api("/api/me");
+  document.title = me.brand;
+  $("#brand").textContent = me.brand;
+  $("#hello").textContent = "سلام " + (me.user.first_name || me.user.username || "") + " 👋";
+  $("#wallet-badge").textContent = "💳 " + fmt(me.wallet);
+  $("#notice").innerHTML = me.maintenance
+    ? '<div class="card notice">🛠 فروشگاه موقتاً در حالت تعمیر است.</div>' : "";
+}
+
+function showModal(html) {
+  $("#modal-root").innerHTML =
+    '<div class="modal-back" id="modal-back"><div class="modal">' + html + "</div></div>";
+  $("#modal-back").addEventListener("click", (e) => {
+    if (e.target.id === "modal-back") closeModal();
+  });
+}
+function closeModal() { $("#modal-root").innerHTML = ""; }
+
+function copyText(text) {
+  if (navigator.clipboard) navigator.clipboard.writeText(text)
+    .then(() => toast("کپی شد ✅")).catch(() => toast(text));
+  else toast(text);
+}
+
+/* ---------- views ---------- */
+async function viewPlans() {
+  const data = await api("/api/plans");
+  plans = data.plans;
+  if (!plans.length) return '<div class="card muted">فعلاً پلنی برای فروش فعال نیست.</div>';
+  const cats = [...new Set(plans.map((p) => p.category))];
+  return cats.map((cat) =>
+    "<h2>📍 " + esc(cat) + '</h2><div class="grid">' +
+    plans.filter((p) => p.category === cat).map((p) =>
+      '<div class="card plan"><div class="name">' + esc(p.name) + "</div>" +
+      '<div class="meta">' + p.gb + " گیگ • " + p.days + " روز</div>" +
+      '<div class="price">' + fmt(p.price_for_you) + "</div>" +
+      '<button class="btn block" data-buy="' + p.id + '">خرید</button></div>'
+    ).join("") + "</div>").join("");
+}
+
+function viewServices() {
+  if (!me.services.length)
+    return '<div class="card muted">هنوز سرویسی ندارید. از بخش خرید شروع کنید.</div>';
+  return me.services.map((s) =>
+    '<div class="card"><div class="row between"><b>📦 سرویس #' + s.id + "</b>" +
+    '<span class="badge ok">' + esc(s.status) + "</span></div>" +
+    '<div class="muted small">' + (s.gb ?? "?") + " گیگ • " + (s.days ?? "?") +
+    " روز • خرید: " + fmtDate(s.created_at) + "</div>" +
+    (s.sub_url
+      ? '<div class="sub-link mono">' + esc(s.sub_url) + "</div>" +
+        '<button class="btn ghost small" data-copy="' + esc(s.sub_url) +
+        '">📋 کپی لینک اشتراک</button>'
+      : '<div class="muted small">لینک اشتراک ثبت نشده است.</div>') +
+    "</div>").join("");
+}
+
+function viewWallet() {
+  const presets = (me.topup_presets || []).map((a) =>
+    '<button class="btn ghost" data-topup="' + a + '">' + fmt(a) + "</button>").join("");
+  return '<div class="card wallet-hero"><div class="muted">موجودی کیف پول</div>' +
+    '<div class="amount">' + fmt(me.wallet) + "</div></div>" +
+    '<div class="card"><h3>شارژ کیف پول (کارت‌به‌کارت)</h3>' +
+    '<div class="presets">' + presets + "</div>" +
+    '<label>مبلغ دلخواه (تومان)</label>' +
+    '<input id="topup-amount" type="number" inputmode="numeric" min="0" placeholder="مثلاً ۱۵۰۰۰۰">' +
+    '<button class="btn block" id="topup-custom">ثبت درخواست شارژ</button>' +
+    '<div class="muted small">حداقل ' + fmt(me.wallet_min_charge) +
+    (me.wallet_max_charge ? " • حداکثر " + fmt(me.wallet_max_charge) : "") +
+    "</div></div>";
+}
+
+async function viewOrders() {
+  const data = await api("/api/orders");
+  if (!data.orders.length) return '<div class="card muted">سفارشی ثبت نشده است.</div>';
+  return data.orders.map((o) => {
+    const [label, cls] = STATUS_FA[o.status] || [o.status, ""];
+    return '<div class="card"><div class="row between"><b>#' + o.id + " • " +
+      esc(KIND_FA[o.kind] || o.kind) + '</b><span class="badge ' + cls + '">' +
+      esc(label) + '</span></div><div class="muted small">' + fmt(o.amount) +
+      " • " + fmtDate(o.created_at) +
+      (o.card_last4 ? " • کارت …" + esc(o.card_last4) : "") + "</div>" +
+      (o.status === "awaiting_receipt"
+        ? '<button class="btn ghost small" data-receipt="' + o.id +
+          '">🧾 ثبت ۴ رقم آخر کارت</button>' : "") + "</div>";
+  }).join("");
+}
+
+async function render(view) {
+  currentView = view;
+  document.querySelectorAll("#bottom-nav button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === view));
+  const main = $("#view");
+  main.innerHTML = '<div class="card muted">در حال بارگذاری…</div>';
+  try {
+    main.innerHTML = view === "plans" ? await viewPlans()
+      : view === "services" ? viewServices()
+      : view === "wallet" ? viewWallet()
+      : await viewOrders();
+    bindView();
+  } catch (e) {
+    main.innerHTML = '<div class="card notice">⚠️ ' + esc(e.message) + "</div>";
+  }
+}
+
+function bindView() {
+  document.querySelectorAll("[data-buy]").forEach((b) =>
+    b.addEventListener("click", () => buyModal(Number(b.dataset.buy))));
+  document.querySelectorAll("[data-copy]").forEach((b) =>
+    b.addEventListener("click", () => copyText(b.dataset.copy)));
+  document.querySelectorAll("[data-topup]").forEach((b) =>
+    b.addEventListener("click", () => topup(Number(b.dataset.topup))));
+  document.querySelectorAll("[data-receipt]").forEach((b) =>
+    b.addEventListener("click", () => receiptModal(Number(b.dataset.receipt))));
+  const custom = $("#topup-custom");
+  if (custom) custom.addEventListener("click", () =>
+    topup(Number($("#topup-amount").value || 0)));
+}
+
+/* ---------- actions ---------- */
+function buyModal(planId) {
+  const p = plans.find((x) => x.id === planId);
+  if (!p) return;
+  const enough = me.wallet >= p.price_for_you;
+  showModal("<h3>" + esc(p.name) + "</h3>" +
+    '<div class="muted">' + p.gb + " گیگ • " + p.days + " روز</div>" +
+    '<div class="price" style="font-size:20px;font-weight:bold;margin:10px 0">' +
+    fmt(p.price_for_you) + "</div>" +
+    '<div class="muted small">موجودی کیف پول: ' + fmt(me.wallet) + "</div>" +
+    '<div class="row" style="margin-top:14px">' +
+    '<button class="btn" id="buy-wallet"' + (enough ? "" : " disabled") +
+    ">👛 پرداخت از کیف پول</button>" +
+    '<button class="btn ghost" id="buy-card">💳 کارت‌به‌کارت</button></div>' +
+    (enough ? "" : '<div class="muted small">موجودی کافی نیست؛ اول کیف پول را شارژ کنید یا کارت‌به‌کارت بپردازید.</div>'));
+  $("#buy-wallet").addEventListener("click", () => buy(planId, "wallet"));
+  $("#buy-card").addEventListener("click", () => buy(planId, "card"));
+}
+
+async function buy(planId, method) {
+  try {
+    const data = await api("/api/buy", {method: "POST", body: {plan_id: planId, method}});
+    if (method === "card") return cardModal(data);
+    closeModal(); await loadMe();
+    toast("✅ سرویس شما آماده شد.");
+    render("services");
+  } catch (e) { toast("⚠️ " + e.message); }
+}
+
+async function topup(amount) {
+  if (!amount || amount <= 0) return toast("مبلغ را وارد کنید.");
+  try {
+    const data = await api("/api/topup-request", {method: "POST", body: {amount}});
+    cardModal(data);
+  } catch (e) { toast("⚠️ " + e.message); }
+}
+
+function cardModal(data) {
+  showModal("<h3>💳 پرداخت کارت‌به‌کارت</h3>" +
+    "<div>مبلغ <b>" + fmt(data.order.amount) + "</b> را به کارت زیر واریز کنید:</div>" +
+    '<div class="sub-link mono" style="font-size:17px;text-align:center">' +
+    esc(data.card.number) + "</div>" +
+    '<div class="muted">به نام: ' + esc(data.card.name || "—") + "</div>" +
+    '<button class="btn ghost small" id="copy-card">📋 کپی شماره کارت</button>' +
+    "<label>۴ رقم آخر کارت خودتان</label>" +
+    '<input id="last4" type="text" inputmode="numeric" maxlength="4" placeholder="مثلاً ۱۲۳۴">' +
+    '<button class="btn block" id="send-receipt">ثبت و ارسال برای بررسی</button>' +
+    '<div class="muted small">پس از تأیید مدیریت، سفارش #' + data.order.id +
+    " فعال می‌شود و در تلگرام خبرتان می‌کنیم.</div>");
+  $("#copy-card").addEventListener("click", () => copyText(data.card.number));
+  $("#send-receipt").addEventListener("click", async () => {
+    try {
+      await api("/api/orders/" + data.order.id + "/receipt",
+        {method: "POST", body: {card_last4: $("#last4").value}});
+      closeModal(); toast("✅ رسید ثبت شد؛ در انتظار بررسی مدیریت.");
+      render("orders");
+    } catch (e) { toast("⚠️ " + e.message); }
+  });
+}
+
+function receiptModal(orderId) {
+  showModal("<h3>🧾 ثبت رسید سفارش #" + orderId + "</h3>" +
+    "<label>۴ رقم آخر کارت خودتان</label>" +
+    '<input id="last4" type="text" inputmode="numeric" maxlength="4">' +
+    '<button class="btn block" id="send-receipt">ثبت برای بررسی</button>');
+  $("#send-receipt").addEventListener("click", async () => {
+    try {
+      await api("/api/orders/" + orderId + "/receipt",
+        {method: "POST", body: {card_last4: $("#last4").value}});
+      closeModal(); toast("✅ رسید ثبت شد."); render("orders");
+    } catch (e) { toast("⚠️ " + e.message); }
+  });
+}
+
+document.querySelectorAll("#bottom-nav button").forEach((b) =>
+  b.addEventListener("click", () => render(b.dataset.view)));
+
+(async function init() {
+  if (!initData) {
+    $("#view").innerHTML = '<div class="card notice">این صفحه مینی‌اپ تلگرام است و ' +
+      "باید از داخل ربات باز شود تا هویت شما تأیید شود.</div>";
+    $("#hello").textContent = "";
+    return;
+  }
+  try { await loadMe(); await render("plans"); }
+  catch (e) {
+    $("#view").innerHTML = '<div class="card notice">⚠️ ' + esc(e.message) + "</div>";
+  }
+})();
+</script>
+</body>
+</html>
