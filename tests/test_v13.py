@@ -192,7 +192,22 @@ class TestV13(unittest.TestCase):
         import sqlite3
         dest = sqlite3.connect(":memory:")
         self.shop.db.conn.backup(dest)
-        data = dest.serialize()
+        if hasattr(dest, "serialize"):
+            data = dest.serialize()
+        else:
+            # Python 3.10 has no serialize(); backup via a temp file.
+            import os
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            try:
+                file_dest = sqlite3.connect(tmp_path)
+                dest.backup(file_dest)
+                file_dest.close()
+                with open(tmp_path, "rb") as fh:
+                    data = fh.read()
+            finally:
+                os.unlink(tmp_path)
         self.shop.db.set_setting("brand_name", "عوض شد")
         ok, _ = self.shop.restore_backup_bytes(ADMIN, data)
         self.assertTrue(ok)

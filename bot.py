@@ -1731,7 +1731,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.4.2"
+VERSION = "3.4.3"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -3543,8 +3543,25 @@ class ShopBot:
         if not data or not data.startswith(b"SQLite format 3"):
             return False, "فایل بکاپ معتبر نیست."
         try:
-            src = sqlite3.connect(":memory:")
-            src.deserialize(data)
+            if hasattr(sqlite3.Connection, "deserialize"):
+                src = sqlite3.connect(":memory:")
+                src.deserialize(data)
+            else:
+                # Python 3.10: no serialize/deserialize (added in 3.11);
+                # stage the upload in a temp file and open it read-only.
+                import os
+                import tempfile
+                fd, tmp_path = tempfile.mkstemp(suffix=".db")
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                    src = sqlite3.connect(f"file:{tmp_path}?mode=ro",
+                                          uri=True)
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
             tables = {r[0] for r in src.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
         except Exception:

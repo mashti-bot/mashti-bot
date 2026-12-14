@@ -94,7 +94,7 @@ usage() {
   # هاست cPanel فقط کرون:
   ./install.sh --cron-mode
   # ارتقا از زیپ جدید:
-  ./install.sh update --zip mashti-bot-3.4.2.zip
+  ./install.sh update --zip mashti-bot-3.4.3.zip
 EOF
 }
 
