@@ -2043,7 +2043,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -2414,19 +2414,83 @@ class ShopBot:
             self._protect_registry_db()
         self._drivers = {}
         self.ensure_default_panel()
+        self._quiet_unconfigured_panels()
 
     # -- panels ---------------------------------------------------------
     def ensure_default_panel(self):
         if self.db.one("SELECT COUNT(*) c FROM panels")["c"]:
             return
+        # A fresh install has no panel yet: the placeholder row must
+        # start INACTIVE. Before v3.6.1 it started active, the
+        # health check failed it within minutes, and every new bot
+        # showed «پنل اصلی (پاسارگارد) خراب (فروش متوقف)» forever.
+        env_credential = any(os.environ.get(name) for name in (
+            "PANEL_MAIN_USERNAME", "PANEL_MAIN_PASSWORD",
+            "PANEL_MAIN_TOKEN", "PANEL_MAIN_API_KEY",
+            "PASARGUARD_ADMIN_USERNAME", "PASARGUARD_ADMIN_PASSWORD",
+            "PASARGUARD_API_TOKEN", "PASARGUARD_API_KEY"))
+        configured = bool(self.cfg.panel_base_url and
+                          (self.cfg.panel_username or
+                           self.cfg.panel_password or env_credential))
         self.db.run(
-            "INSERT INTO panels(id,name,type,base_url,cred_ref,options,created_at)"
-            " VALUES(1,?,?,?,?,?,?)",
+            "INSERT INTO panels(id,name,type,base_url,cred_ref,options,"
+            "active,created_at) VALUES(1,?,?,?,?,?,?,?)",
             ("پنل اصلی", "pasarguard", self.cfg.panel_base_url, "MAIN",
              json.dumps({"group_ids": self.cfg.panel_group_ids,
                          "group_name": self.cfg.panel_group_name,
                          "expire_format": self.cfg.panel_expire_format}),
-             now_ts()))
+             1 if configured else 0, now_ts()))
+
+    def panel_is_configured(self, panel):
+        """True when a panel row has enough to even attempt a
+        connection (base URL + some credential, in DB or env).
+        Unconfigured placeholders are not 'broken' — they are simply
+        not set up yet, and must stay quiet everywhere."""
+        if not panel:
+            return False
+        ptype = (panel["type"] or "").lower()
+        if ptype == "manual":
+            return True
+        keys = panel.keys()
+
+        def val(col):
+            return str(panel[col] or "").strip() if col in keys else ""
+
+        has_credential = any(val(c) for c in
+                             ("username", "password", "token", "api_key"))
+        if not has_credential:
+            ref = re.sub(r"[^A-Z0-9]", "_",
+                         (val("cred_ref") or "MAIN").upper())
+            names = [f"PANEL_{ref}_{kind}" for kind in
+                     ("USERNAME", "PASSWORD", "TOKEN", "API_KEY")]
+            if ref == "MAIN":
+                names += ["PASARGUARD_ADMIN_USERNAME",
+                          "PASARGUARD_ADMIN_PASSWORD",
+                          "PASARGUARD_API_TOKEN", "PASARGUARD_API_KEY"]
+            has_credential = any(os.environ.get(n) for n in names) or \
+                bool(self.cfg.panel_username or self.cfg.panel_password)
+        if ptype == "redox":
+            return has_credential
+        if self._cpw_is_custom_panel(panel):
+            recipe = val("recipe")
+            return bool(val("base_url") or
+                        (recipe and recipe not in ("{}", "null")))
+        base = val("base_url") or (self.cfg.panel_base_url
+                                   if ptype == "pasarguard" else "")
+        return bool(base and has_credential)
+
+    def _quiet_unconfigured_panels(self):
+        """Existing installs: deactivate placeholder panels that were
+        never configured so their broken-panel alert disappears.
+        Configured panels (even dead ones) are never touched."""
+        try:
+            rows = self.db.all("SELECT * FROM panels WHERE active=1")
+        except Exception:
+            return
+        for panel in rows:
+            if not self.panel_is_configured(panel):
+                self.db.run("UPDATE panels SET active=0 WHERE id=?",
+                            (panel["id"],))
 
     def panel_row(self, panel_id):
         return self.db.one("SELECT * FROM panels WHERE id=?", (panel_id or 1,))
@@ -6356,7 +6420,8 @@ class ShopBot:
             return
         self.db.meta_set("last_health_run", now_ts())
         for panel in self.db.all("SELECT * FROM panels WHERE active=1"):
-            if panel["type"] == "manual":
+            if panel["type"] == "manual" or \
+                    not self.panel_is_configured(panel):
                 continue
             try:
                 ok, msg = self.driver_for(panel["id"]).test_connection()
@@ -8492,8 +8557,11 @@ class ShopBot:
             "revenue_today": one(rev, (day,)),
             "revenue_month": one(rev, (month,)),
             "agents": one("SELECT COUNT(*) c FROM users WHERE is_agent=1"),
-            "panels_down": one("SELECT COUNT(*) c FROM panels WHERE active=1 "
-                               "AND last_health_ok=0"),
+            "panels_down": sum(
+                1 for p in self.db.all(
+                    "SELECT * FROM panels WHERE active=1 "
+                    "AND last_health_ok=0")
+                if self.panel_is_configured(p)),
             "maintenance": self.db.setting("maintenance_mode") == "1",
         }
         if self.builder_mode:
@@ -8979,7 +9047,9 @@ class ShopBot:
         call from the dashboard)."""
         lines = []
         for panel in self.db.all("SELECT * FROM panels ORDER BY id"):
-            if not panel["active"]:
+            if not self.panel_is_configured(panel):
+                state = "⚪ تنظیم نشده"
+            elif not panel["active"]:
                 state = "⛔ غیرفعال"
             elif panel["last_health_ok"] is None:
                 state = "❔ تست نشده"
@@ -9008,10 +9078,13 @@ class ShopBot:
             alerts.append("🚧 حالت تعمیر روشن است؛ کاربران فعلاً نمی‌توانند "
                           + ("ربات بسازند." if self.builder_mode
                              else "خرید کنند."))
-        # Only ENABLED panels alert; a disabled/removed panel is quiet.
-        down_panels = [] if self.builder_mode else self.db.all(
-            "SELECT * FROM panels WHERE active=1 AND last_health_ok=0 "
-            "ORDER BY id")
+        # Only ENABLED, configured panels alert; a disabled/removed
+        # or never-configured placeholder panel is quiet.
+        down_panels = [] if self.builder_mode else [
+            p for p in self.db.all(
+                "SELECT * FROM panels WHERE active=1 "
+                "AND last_health_ok=0 ORDER BY id")
+            if self.panel_is_configured(p)]
         for panel in down_panels:
             alerts.append(
                 f"🚨 پنل «{esc(panel_display_name(panel['name'], panel['type']))}»"
@@ -9283,7 +9356,8 @@ class ShopBot:
         items, page, pages = paginate(panels, page)
         rows = []
         for panel in items:
-            health = ("❔" if panel["last_health_ok"] is None
+            health = ("⚪" if not self.panel_is_configured(panel)
+                      else "❔" if panel["last_health_ok"] is None
                       else "✅" if panel["last_health_ok"] else "🚨")
             rows.append([(f"{health} {'✅' if panel['active'] else '⛔'} "
                           f"{panel_display_name(panel['name'], panel['type'])}",
@@ -9395,6 +9469,13 @@ class ShopBot:
         if nxt == "type":
             return ("نوع پنل را بفرستید (کد انگلیسی):\n" +
                     panel_drivers.panel_type_choices_text())
+        if nxt == "base_url" and (fields.get("type") or "").lower() in \
+                ("pasarguard", "marzban", "marzneshin"):
+            return ("آدرس پنل را بفرستید؛ فقط ریشه پنل، بدون "
+                    "/dashboard و بدون /api در انتها.\n"
+                    "مثال درست: https://panel.example.com:8000\n"
+                    "(اگر آدرس داشبورد را بفرستید، خودکار اصلاحش "
+                    "می‌کنم.)")
         if nxt == "token" and \
                 (fields.get("type") or "").lower() == "redox":
             return ("کلید API ردوکس را بفرستید (sk_live_...؛ از بخش "
@@ -9434,7 +9515,9 @@ class ShopBot:
                  f"شبکه محلی (LAN): {'مجاز' if p['allow_lan'] else 'غیرمجاز'}",
                  f"موجودی انبار: {fa_num(stock)}",
                  "سلامت اتصال: " + (
-                     "❔ هنوز تست نشده" if p["last_health_ok"] is None
+                     "⚪ تنظیم نشده؛ از «افزودن پنل» وصلش کنید"
+                     if not self.panel_is_configured(p)
+                     else "❔ هنوز تست نشده" if p["last_health_ok"] is None
                      else "✅ برقرار" if p["last_health_ok"]
                      else "🚨 قطع (فروش پلن‌هایش متوقف است)")]
         for field_name, label, secret in self.PANEL_FIELDS:
@@ -9567,6 +9650,20 @@ class ShopBot:
                     (float(credit), panel_id))
             except Exception:
                 pass
+        # Persist auto-discovered PasarGuard group_ids so orders do
+        # not depend on rediscovery after every restart.
+        discovered = getattr(self._drivers.get(panel_id),
+                             "_discovered_group_ids", None)
+        if ok and discovered:
+            try:
+                opts = json.loads(panel["options"] or "{}")
+                if not opts.get("group_ids"):
+                    opts["group_ids"] = [int(i) for i in discovered]
+                    self.db.run(
+                        "UPDATE panels SET options=? WHERE id=?",
+                        (json.dumps(opts), panel_id))
+            except Exception:
+                pass
         if credit is not None and (
                 (panel["type"] or "").lower() == "redox" or
                 self._cpw_is_custom_panel(panel)):
@@ -9628,6 +9725,10 @@ class ShopBot:
                         # default Seller API base.
                         value = panel_drivers.RedoxDriver._normalize_base(
                             value)
+                    elif value and (panel["type"] or "").lower() in \
+                            ("pasarguard", "marzban", "marzneshin"):
+                        value = panel_drivers.\
+                            normalize_marzban_family_base_url(value)
                     elif value:
                         value = panel_drivers.normalize_panel_base_url(
                             value)
@@ -11461,7 +11562,12 @@ class ShopBot:
             elif step == "password" and value != "-":
                 value = panel_drivers.clean_secret_input(value)
             elif step == "base_url" and value != "-":
-                value = panel_drivers.normalize_panel_base_url(value)
+                if (fields.get("type") or "").lower() in \
+                        ("pasarguard", "marzban", "marzneshin"):
+                    value = panel_drivers.\
+                        normalize_marzban_family_base_url(value)
+                else:
+                    value = panel_drivers.normalize_panel_base_url(value)
             elif step == "username":
                 value = panel_drivers.clean_secret_input(value)
             fields[step] = value
@@ -12518,6 +12624,10 @@ class ShopBot:
         if action == "adm_health_test":
             results = []
             for panel in self.db.all("SELECT * FROM panels WHERE active=1"):
+                if not self.panel_is_configured(panel):
+                    results.append(
+                        f"⚪ {esc(panel['name'])}: تنظیم نشده")
+                    continue
                 try:
                     ok, message = self.driver_for(panel["id"]).test_connection()
                 except Exception as exc:

@@ -35,7 +35,13 @@ def make(builder=False, brand="فروشگاه نمونه"):
                         builder_mode=builder)
     db = botmod.DB(":memory:")
     tg = FakeTG()
-    return botmod.ShopBot(db, tg, cfg), tg
+    shop = botmod.ShopBot(db, tg, cfg)
+    # Since v3.6.1 an unconfigured placeholder panel starts inactive
+    # and quiet; this fixture is a shop WITH a configured panel.
+    db.run("UPDATE panels SET active=1, "
+           "base_url='https://panel.example.com', username='admin', "
+           "password='x' WHERE id=1")
+    return shop, tg
 
 
 def msg(tg_id, text, chat_type="private", **kw):

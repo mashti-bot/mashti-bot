@@ -1,0 +1,261 @@
+"""v3.6.1 regressions, both seen live on 2026-12-16 on every bot:
+
+1. Fresh installs showed «پنل اصلی (پاسارگارد): 🚨 خراب (فروش
+   متوقف)» + «پاسخ نمی‌دهد» forever: the placeholder default panel
+   was created ACTIVE with no base URL/credentials, so the health
+   check failed it and alerted. Unconfigured panels must be quiet
+   (inactive, no alert, «تنظیم نشده»), including on existing DBs
+   after update; configured-but-dead panels must still alert.
+2. «pasarguard auth failed (HTTP 405)»: admins paste the dashboard
+   URL (…/dashboard/) as base_url; the driver then POSTed to
+   …/dashboard/api/admin/token and the web frontend answered 405.
+   The base must be reduced to the API root, an http base that
+   redirects to https retried over https, and PasarGuard pg_key_
+   API keys sent via X-Api-Key.
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bot as botmod
+import panels as panelmod
+from panels import PanelConfig, make_driver
+from test_bot import FakeTG, ADMIN
+
+ENV_KEYS = ("PANEL_MAIN_USERNAME", "PANEL_MAIN_PASSWORD",
+            "PANEL_MAIN_TOKEN", "PANEL_MAIN_API_KEY",
+            "PASARGUARD_BASE_URL", "PASARGUARD_ADMIN_USERNAME",
+            "PASARGUARD_ADMIN_PASSWORD", "PASARGUARD_API_TOKEN",
+            "PASARGUARD_API_KEY", "PASARGUARD_GROUP_IDS")
+
+
+class FreshBotCase(unittest.TestCase):
+    def setUp(self):
+        self.saved_env = {k: os.environ.get(k) for k in ENV_KEYS}
+        for k in ENV_KEYS:
+            os.environ.pop(k, None)
+        self.calls = []
+
+        def transport(method, url, headers=None, json_body=None,
+                      form_body=None, timeout=30, ssl_context=None):
+            self.calls.append((method, url))
+            return 500, {"detail": "boom"}, {}
+
+        self.transport = transport
+
+    def tearDown(self):
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def fresh_shop(self, db=None):
+        cfg = botmod.Config(bot_token="FAKE-TOKEN-NOT-REAL",
+                            admin_ids={ADMIN}, db_path=":memory:",
+                            brand="Kishnet")
+        tg = FakeTG()
+        shop = botmod.ShopBot(db or botmod.DB(":memory:"), tg, cfg,
+                              transport=self.transport)
+        return shop, tg
+
+    def dashboard_text(self, shop, tg):
+        user = shop.db.ensure_user(ADMIN)
+        tg.messages.clear()
+        shop.show_admin(ADMIN, user)
+        return "\n".join(t for _, t, _ in tg.messages)
+
+
+class TestPlaceholderPanelQuiet(FreshBotCase):
+    def test_fresh_install_placeholder_inactive_no_alert(self):
+        shop, tg = self.fresh_shop()
+        panel = shop.panel_row(1)
+        self.assertEqual(panel["active"], 0)
+        self.assertFalse(shop.panel_is_configured(panel))
+        # Health check must not test it, mark it broken, or alert.
+        shop.db.meta_set("last_health_run", 0)
+        tg.messages.clear()
+        shop._health_checks()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(tg.messages, [])
+        self.assertIsNone(shop.panel_row(1)["last_health_ok"])
+        text = self.dashboard_text(shop, tg)
+        self.assertIn("تنظیم نشده", text)
+        self.assertNotIn("خراب", text)
+        self.assertNotIn("پاسخ نمی‌دهد", text)
+        self.assertEqual(shop.dashboard_stats()["panels_down"], 0)
+
+    def test_existing_broken_placeholder_quieted_on_update(self):
+        shop, tg = self.fresh_shop()
+        # Simulate a pre-3.6.1 DB: placeholder active + health failed.
+        shop.db.run("UPDATE panels SET active=1, last_health_ok=0, "
+                    "base_url='', username='', password='', token='', "
+                    "api_key='' WHERE id=1")
+        shop2, tg2 = self.fresh_shop(db=shop.db)
+        self.assertEqual(shop2.panel_row(1)["active"], 0)
+        text = self.dashboard_text(shop2, tg2)
+        self.assertNotIn("خراب", text)
+        self.assertNotIn("پاسخ نمی‌دهد", text)
+
+    def test_configured_dead_panel_still_alerts(self):
+        shop, tg = self.fresh_shop()
+        shop.db.run(
+            "UPDATE panels SET active=1, last_health_ok=0, "
+            "base_url='https://panel.example.com:8000', "
+            "username='admin', password='x' WHERE id=1")
+        shop2, tg2 = self.fresh_shop(db=shop.db)
+        self.assertEqual(shop2.panel_row(1)["active"], 1)
+        self.assertTrue(shop2.panel_is_configured(shop2.panel_row(1)))
+        text = self.dashboard_text(shop2, tg2)
+        self.assertIn("خراب", text)
+        self.assertIn("پاسخ نمی‌دهد", text)
+        self.assertEqual(shop2.dashboard_stats()["panels_down"], 1)
+
+
+class Recorder:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, method, url, headers=None, json_body=None,
+                 form_body=None, timeout=30, ssl_context=None):
+        self.calls.append((method, url, headers or {}, json_body, form_body))
+        for (m, suffix), resp in self.routes.items():
+            if m == method and url.endswith(suffix):
+                return resp
+        return 404, {"detail": "Not Found"}, {}
+
+
+def cfg(base_url, credentials=None):
+    return PanelConfig(
+        type="pasarguard", name="t", base_url=base_url,
+        cred_ref="TEST361", allow_lan=True, options={"group_ids": [1]},
+        credentials=credentials if credentials is not None else
+        {"USERNAME": "admin", "PASSWORD": "x"})
+
+
+class TestPasarGuard405(unittest.TestCase):
+    def setUp(self):
+        self._saved_group_env = os.environ.pop("PASARGUARD_GROUP_IDS", None)
+        os.environ.pop("PASARGUARD_GROUP_NAME", None)
+
+    def tearDown(self):
+        if self._saved_group_env is not None:
+            os.environ["PASARGUARD_GROUP_IDS"] = self._saved_group_env
+
+    def test_dashboard_url_reduced_to_root(self):
+        cases = {
+            "https://panel.example.com:8000/dashboard/":
+                "https://panel.example.com:8000",
+            "https://panel.example.com:8000/dashboard/login":
+                "https://panel.example.com:8000",
+            "panel.example.com:8000/dashboard":
+                "https://panel.example.com:8000",
+            "https://panel.example.com/api/admin/token":
+                "https://panel.example.com",
+            "https://panel.example.com/sub/abc123":
+                "https://panel.example.com",
+            "https://panel.example.com/pg/dashboard":
+                "https://panel.example.com/pg",
+            "https://panel.example.com:8000":
+                "https://panel.example.com:8000",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(
+                panelmod.normalize_marzban_family_base_url(raw),
+                expected, raw)
+
+    def test_auth_posts_to_root_not_dashboard(self):
+        rec = Recorder({
+            ("POST", "/api/admin/token"): (200, {"access_token": "jwt"}, {}),
+            ("GET", "/api/admin"): (200, {"username": "root"}, {}),
+        })
+        d = make_driver(cfg("https://panel.example.com:8000/dashboard/"), rec)
+        ok, msg = d.test_connection()
+        self.assertTrue(ok, msg)
+        self.assertEqual(rec.calls[0][1],
+                         "https://panel.example.com:8000/api/admin/token")
+
+    def test_http_405_retried_over_https(self):
+        def transport(method, url, headers=None, json_body=None,
+                      form_body=None, timeout=30, ssl_context=None):
+            if url.startswith("http://"):
+                return 405, {"detail": "Method Not Allowed"}, {}
+            if url.endswith("/api/admin/token"):
+                return 200, {"access_token": "jwt"}, {}
+            return 200, {"username": "root"}, {}
+
+        d = make_driver(cfg("http://panel.example.com:8000"), transport)
+        ok, msg = d.test_connection()
+        self.assertTrue(ok, msg)
+        self.assertEqual(d.base, "https://panel.example.com:8000")
+
+    def test_405_error_explains_in_persian(self):
+        rec = Recorder({
+            ("POST", "/api/admin/token"): (405, {"detail": "no"}, {})})
+        d = make_driver(cfg("https://panel.example.com:8000"), rec)
+        ok, msg = d.test_connection()
+        self.assertFalse(ok)
+        self.assertIn("405", msg)
+        self.assertIn("/dashboard", msg)
+
+    def test_group_ids_auto_discovered_all_groups(self):
+        # Hero vpn live failure: group not named "Default" -> every
+        # order died with «group_ids unknown» after a clean connect.
+        rec = Recorder({
+            ("POST", "/api/admin/token"): (200, {"access_token": "jwt"}, {}),
+            ("GET", "/api/groups"): (200, {"groups": [
+                {"id": 3, "name": "Hero"}, {"id": 5, "name": "VIP"}]}, {}),
+            ("POST", "/api/user"): (201, {
+                "username": "u1", "subscription_url": "/sub/u1",
+                "used_traffic": 0, "data_limit": 10 * 1024 ** 3,
+                "expire": 1893456000, "status": "active"}, {}),
+        })
+        d = make_driver(cfg("https://panel.example.com:8000"), rec)
+        d.cfg.options = {}
+        info = d.create_service("u1", 10, 30)
+        self.assertIn("/sub/u1", info.sub_url)
+        create = [c for c in rec.calls if c[1].endswith("/api/user")][0]
+        self.assertEqual(create[3]["group_ids"], [3, 5])
+
+    def test_group_ids_named_group_preferred_and_shapes(self):
+        rec = Recorder({
+            ("POST", "/api/admin/token"): (200, {"access_token": "jwt"}, {}),
+            ("GET", "/api/groups"): (200, {"data": [
+                {"id": 3, "name": "Hero"}, {"id": 7, "name": "Default"}]},
+                {}),
+        })
+        d = make_driver(cfg("https://panel.example.com:8000"), rec)
+        d.cfg.options = {}
+        self.assertEqual(d.group_ids(), [7])
+
+    def test_no_groups_persian_actionable_error(self):
+        rec = Recorder({
+            ("POST", "/api/admin/token"): (200, {"access_token": "jwt"}, {}),
+            ("GET", "/api/groups"): (200, {"groups": []}, {}),
+            ("GET", "/api/group"): (404, {"detail": "no"}, {}),
+        })
+        d = make_driver(cfg("https://panel.example.com:8000"), rec)
+        d.cfg.options = {}
+        with self.assertRaises(panelmod.PanelError) as cm:
+            d.group_ids()
+        self.assertIn("گروهی در پنل پاسارگارد پیدا نشد", str(cm.exception))
+        self.assertIn("شناسه گروه‌ها", str(cm.exception))
+
+    def test_pg_api_key_uses_x_api_key(self):
+        rec = Recorder({
+            ("GET", "/api/admin"): (200, {"username": "root"}, {})})
+        d = make_driver(
+            cfg("https://panel.example.com:8000/dashboard",
+                credentials={"API_KEY": "pg_key_abc-123"}), rec)
+        ok, msg = d.test_connection()
+        self.assertTrue(ok, msg)
+        self.assertEqual(rec.calls[0][2].get("X-Api-Key"), "pg_key_abc-123")
+        self.assertNotIn("Authorization", rec.calls[0][2])
+
+
+if __name__ == "__main__":
+    unittest.main()

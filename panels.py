@@ -112,7 +112,9 @@ def normalize_panel_base_url(value):
 
     ``panel.example.com:8000`` (no scheme), quoted/zero-width pastes
     and trailing slashes/punctuation all become a usable https URL.
-    Empty stays empty (caller decides the default)."""
+    Query/fragment copied from the browser address bar are dropped
+    (they can never be part of an API base). Empty stays empty
+    (caller decides the default)."""
     text = clean_secret_input(value, strip_internal=True)
     text = text.rstrip(".,;")
     if not text or text == "-":
@@ -120,7 +122,53 @@ def normalize_panel_base_url(value):
     if "://" not in text:
         # host[:port][/path] pasted without a scheme.
         text = "https://" + text.lstrip("/")
+    text = text.split("#", 1)[0].split("?", 1)[0]
     return text.rstrip("/")
+
+
+# Path segments that mean "the admin pasted a web page of the panel,
+# not its API root". PasarGuard/Marzban dashboards live at
+# /dashboard/ (login under it), docs at /docs, subscription links
+# under /sub/<token>. Appending /api/... after any of those hits the
+# static frontend, which answers POST with HTTP 405 — the exact
+# «pasarguard auth failed (HTTP 405)» seen live on 2026-12-16.
+_WEB_PAGE_SEGMENTS = ("dashboard", "login", "docs", "redoc", "sub")
+_API_SUFFIXES = (("api", "admin", "token"), ("api", "admins", "token"),
+                 ("api", "admin"), ("api", "admins"), ("api",),
+                 ("admin", "token"), ("admins", "token"))
+
+
+def normalize_marzban_family_base_url(value):
+    """API root for PasarGuard/Marzban/Marzneshin drivers.
+
+    These drivers append ``/api/...`` themselves, so a pasted
+    dashboard/login/docs/subscription/API URL is reduced to the
+    root (keeping any reverse-proxy prefix before it, e.g.
+    ``https://host/pg/dashboard`` -> ``https://host/pg``)."""
+    base = normalize_panel_base_url(value)
+    if not base:
+        return ""
+    parsed = urllib.parse.urlparse(base)
+    if not parsed.netloc:
+        return base
+    segments = [s for s in parsed.path.split("/") if s]
+    lowered = [s.lower() for s in segments]
+    for marker in _WEB_PAGE_SEGMENTS:
+        if marker in lowered:
+            cut = lowered.index(marker)
+            segments, lowered = segments[:cut], lowered[:cut]
+            break
+    changed = True
+    while changed and segments:
+        changed = False
+        for suffix in _API_SUFFIXES:
+            n = len(suffix)
+            if tuple(lowered[-n:]) == suffix:
+                segments, lowered = segments[:-n], lowered[:-n]
+                changed = True
+                break
+    path = "/" + "/".join(segments) if segments else ""
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 def http_error_fa(status, body=None, what="پنل"):
@@ -135,6 +183,13 @@ def http_error_fa(status, body=None, what="پنل"):
     if status == 404:
         return (f"{what} در این آدرس پیدا نشد (HTTP 404)؛ آدرس پایه پنل "
                 f"(base_url) و مسیر API را بررسی کنید.")
+    if status == 405:
+        return (f"روش درخواست برای این آدرس مجاز نیست (HTTP 405)؛ "
+                f"معمولاً یعنی آدرس پایه به صفحه وب پنل اشاره می‌کند "
+                f"(مثل .../dashboard یا .../login) یا http است و به "
+                f"https ریدایرکت می‌شود. آدرس پایه را فقط ریشه پنل "
+                f"بگذارید؛ مثال: https://panel.example.com:8000 "
+                f"(بدون /dashboard و بدون /api در انتها).")
     if status >= 500:
         return (f"خطای داخلی {what} (HTTP {status})؛ کمی بعد دوباره "
                 f"تلاش کنید (retry later).")
@@ -469,16 +524,37 @@ class MarzbanFamilyDriver(BaseDriver):
 
     def __init__(self, cfg, transport=None):
         super().__init__(cfg, transport)
-        self._token = cfg.secret("TOKEN") or None
+        # A pasted /dashboard (or /login, /api, sub-link) base made
+        # every call hit the web frontend -> HTTP 405 on auth.
+        self.base = normalize_marzban_family_base_url(self.base)
+        self._stored_token = (cfg.secret("TOKEN")
+                              or cfg.secret("API_KEY") or None)
+        self._token = self._stored_token
+
+    def _auth_headers(self):
+        token = self._token_value()
+        # PasarGuard API keys (pg_key_...) authenticate via
+        # X-Api-Key / "Authorization: apikey ...", not Bearer.
+        if str(token).startswith("pg_key_"):
+            return {"X-Api-Key": token}
+        return {"Authorization": f"Bearer {token}"}
 
     def _token_value(self):
         if self._token:
             return self._token
-        status, body, _ = self.http(
-            "POST", self.auth_path,
-            form_body={"username": self.cfg.secret("USERNAME"),
-                       "password": self.cfg.secret("PASSWORD"),
-                       "grant_type": "password"})
+        form = {"username": self.cfg.secret("USERNAME"),
+                "password": self.cfg.secret("PASSWORD"),
+                "grant_type": "password"}
+        status, body, _ = self.http("POST", self.auth_path, form_body=form)
+        if status == 405 and self.base.startswith("http://"):
+            # http base that redirects to https: urllib turns the
+            # redirected POST into a GET, and the token endpoint
+            # answers GET with 405. Retry once over https directly.
+            https_base = "https://" + self.base[len("http://"):]
+            status, body, _ = self.http(
+                "POST", https_base + self.auth_path, form_body=form)
+            if status == 200:
+                self.base = https_base
         token = body.get("access_token") if isinstance(body, dict) else None
         if status != 200 or not token:
             raise PanelError(
@@ -488,12 +564,14 @@ class MarzbanFamilyDriver(BaseDriver):
         return token
 
     def _call(self, method, path, json_body=None):
-        headers = {"Authorization": f"Bearer {self._token_value()}"}
-        status, body, _ = self.http(method, path, headers=headers, json_body=json_body)
-        if status == 401 and not self.cfg.secret("TOKEN"):
+        status, body, _ = self.http(method, path,
+                                    headers=self._auth_headers(),
+                                    json_body=json_body)
+        if status == 401 and not self._stored_token:
             self._token = None
-            headers = {"Authorization": f"Bearer {self._token_value()}"}
-            status, body, _ = self.http(method, path, headers=headers, json_body=json_body)
+            status, body, _ = self.http(method, path,
+                                        headers=self._auth_headers(),
+                                        json_body=json_body)
         return status, body
 
     def test_connection(self):
@@ -620,6 +698,13 @@ class PasarGuardDriver(MarzbanFamilyDriver):
         return int(ts)
 
     def group_ids(self):
+        """Group ids for new users. Explicit option/env wins; else
+        auto-discover from the panel: a group matching the configured
+        name if there is one, otherwise ALL groups (a sales bot's
+        customers need every inbound the panel offers). Before
+        v3.6.1 only a group literally named "Default" was accepted,
+        so panels whose group had any other name connected fine and
+        then failed every order with «group_ids unknown»."""
         ids = self.cfg.options.get("group_ids") or []
         if isinstance(ids, str):
             ids = [int(x) for x in re.split(r"[,\s]+", ids) if x.isdigit()]
@@ -629,20 +714,57 @@ class PasarGuardDriver(MarzbanFamilyDriver):
         ids = [int(x) for x in re.split(r"[,\s]+", env_ids) if x.isdigit()]
         if ids:
             return ids
+        cached = getattr(self, "_discovered_group_ids", None)
+        if cached:
+            return list(cached)
         name = self.cfg.options.get("group_name") or \
             os.environ.get("PASARGUARD_GROUP_NAME", "Default")
+        last_status = None
         for path in ("/api/groups", "/api/group"):
             status, body = self._call("GET", path)
+            last_status = status
             if status != 200:
                 continue
             groups = body if isinstance(body, list) else \
-                (body.get("groups") or body.get("items") or []) if isinstance(body, dict) else []
+                (body.get("groups") or body.get("items") or
+                 body.get("data") or body.get("results") or []) \
+                if isinstance(body, dict) else []
+            found = []
             for g in groups:
-                if isinstance(g, dict) and str(g.get("name", "")).lower() == name.lower() \
-                        and g.get("id") is not None:
-                    return [int(g["id"])]
-        raise PanelError("PasarGuard group_ids unknown: set panel option "
-                         "group_ids or PASARGUARD_GROUP_IDS")
+                if not isinstance(g, dict) or g.get("id") is None:
+                    continue
+                try:
+                    gid = int(g["id"])
+                except (TypeError, ValueError):
+                    continue
+                if str(g.get("name", "")).strip().lower() == \
+                        str(name).strip().lower():
+                    self._discovered_group_ids = [gid]
+                    return [gid]
+                found.append(gid)
+            if found:
+                self._discovered_group_ids = found
+                return list(found)
+        raise PanelError(
+            "گروهی در پنل پاسارگارد پیدا نشد"
+            + (f" (HTTP {last_status})" if last_status else "")
+            + "؛ اول در خود پنل پاسارگارد یک گروه بسازید و اینباندها "
+              "را به آن وصل کنید، یا شناسه گروه را در مدیریت ← پنل‌ها "
+              "← ویرایش مشخصات ← «شناسه گروه‌ها» وارد کنید. "
+              "(PasarGuard group_ids unknown)")
+
+    def test_connection(self):
+        ok, msg = super().test_connection()
+        if not ok:
+            return ok, msg
+        # Auth alone is not sellable: creating a user also needs
+        # group_ids. Verify discovery now so the admin learns at
+        # connect time, not from a failed customer order.
+        try:
+            ids = self.group_ids()
+        except PanelError as e:
+            return False, str(e)
+        return True, msg + f" (گروه‌های پاسارگارد: {','.join(map(str, ids))})"
 
     def _create_payload(self, username, gb, days, note):
         payload = {"username": username, "status": "active",
@@ -667,6 +789,7 @@ class MarzneshinDriver(BaseDriver):
 
     def __init__(self, cfg, transport=None):
         super().__init__(cfg, transport)
+        self.base = normalize_marzban_family_base_url(self.base)
         self._token = cfg.secret("TOKEN") or None
 
     def _token_value(self):
