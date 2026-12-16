@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-INCLUDE = ["bot.py", "panels.py", "qrgen.py", "gateways.py", "webapp.py", "README.md", "INSTALL.md", "CHANGELOG.md",
+INCLUDE = ["bot.py", "panels.py", "bank_sms.py", "qrgen.py", "gateways.py", "webapp.py", "README.md", "INSTALL.md", "CHANGELOG.md",
            "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md", "LICENSE", ".env.example",
            "build_release.py", "install.sh"]
 EXCLUDE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".log", ".pyc", ".lock"}

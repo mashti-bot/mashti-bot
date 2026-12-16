@@ -514,15 +514,21 @@ ensure_env() { # ensure_env DIR
     admins="$(normalize_admins "$ADMIN_IDS_IN")" \
       || die "آیدی ادمین باید عددی باشد (مثل 123456789؛ چند ادمین با کاما جدا شوند)."
   elif ! env_has "$dir" ADMIN_TELEGRAM_IDS; then
-    is_tty || die "آیدی عددی ادمین لازم است: متغیر محیطی ADMIN_IDS را تنظیم کنید."
-    local raw tries=0
-    while :; do
-      printf 'آیدی عددی تلگرام ادمین (چند ادمین با کاما): ' >&2; read -r raw || raw=""
-      tries=$((tries+1))
-      if admins="$(normalize_admins "$raw")"; then break; fi
-      [ "$tries" -ge 3 ] && die "آیدی ادمین باید عددی باشد (مثل 123456789)."
-      warn "آیدی عددی نیست؛ دوباره وارد کنید."
-    done
+    # v3.6.0: admin id is OPTIONAL.  Whoever owns the BotFather
+    # token starts the fresh bot first and becomes its owner
+    # (or /claim CODE when --setup-code was used).
+    admins=""
+    if is_tty; then
+      local raw tries=0
+      while :; do
+        printf 'آیدی عددی تلگرام ادمین (اختیاری؛ خالی = خودتان با اولین /start صاحب ربات می‌شوید): ' >&2; read -r raw || raw=""
+        [ -z "$(trim "$raw")" ] && break
+        tries=$((tries+1))
+        if admins="$(normalize_admins "$raw")"; then break; fi
+        [ "$tries" -ge 3 ] && die "آیدی ادمین باید عددی باشد (مثل 123456789)."
+        warn "آیدی عددی نیست؛ دوباره وارد کنید."
+      done
+    fi
   fi
   # نام فروشگاه (Brand)
   brand="$(trim "$BRAND_IN")"
@@ -920,8 +926,9 @@ do_install() {
   elif is_tty && [ "$existed" != "1" ] && confirm "کد راه‌اندازی ادمین اول ساخته شود؟"; then
     ( cd "$dir" && "$PYTHON" bot.py --make-setup-code )
   else
-    msg "برای ادمین اول: cd \"$dir\" && \"$PYTHON\" bot.py --make-setup-code"
-    msg "بعد کد چاپ‌شده را در ربات بفرستید: ‎/setup <code>‎ (یک ساعت اعتبار دارد)."
+    msg "👑 صاحب توکن BotFather ربات را استارت کند تا صاحب ربات شود (اولین /start)."
+    msg "برای امنیت بیشتر می‌توانید کد راه‌اندازی بسازید: cd \"$dir\" && \"$PYTHON\" bot.py --make-setup-code"
+    msg "بعد کد چاپ‌شده را در ربات بفرستید: ‎/claim <code>‎ (یک ساعت اعتبار دارد)."
   fi
 
   local start_rc=0

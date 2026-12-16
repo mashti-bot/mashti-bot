@@ -644,7 +644,7 @@ class TestShopUi(unittest.TestCase):
 
     def test_schema_12_and_settings_seeded(self):
         self.assertEqual(self.shop.db.meta_get("schema_version"),
-                         "12")
+                         "13")
         cols = [r[1] for r in self.shop.db.conn.execute(
             "PRAGMA table_info(panels)")]
         self.assertIn("last_credit_gb", cols)

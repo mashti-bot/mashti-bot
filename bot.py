@@ -432,6 +432,7 @@ class Config:
     builder_mode: bool = False
     tenants_dir: str = "tenants"
     cron_cycle_seconds: int = CRON_SECONDS_DEFAULT
+    sms_webhook_secret: str = ""  # optional .env fallback; admin panel wins
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -460,6 +461,8 @@ class Config:
             tenants_dir=os.environ.get("TENANTS_DIR", "tenants").strip() or "tenants",
             cron_cycle_seconds=resolve_cron_seconds(
                 env_value=os.environ.get("CRON_CYCLE_SECONDS")),
+            sms_webhook_secret=os.environ.get(
+                "SMS_WEBHOOK_SECRET", "").strip(),
         )
 
     def missing(self) -> list:
@@ -472,8 +475,10 @@ class Config:
             out.append("PASARGUARD_ADMIN_USERNAME")
         if not self.panel_password:
             out.append("PASARGUARD_ADMIN_PASSWORD")
-        if not self.admin_ids:
-            out.append("ADMIN_TELEGRAM_IDS")
+        # ADMIN_TELEGRAM_IDS is optional since v3.6.0: on a fresh
+        # install the BotFather token owner claims ownership with
+        # the first private /start (or /claim CODE when a setup
+        # code was generated).  .env ids stay a bootstrap fallback.
         return out
 
 
@@ -1448,6 +1453,23 @@ for _cat, _label in LOG_CATEGORIES:
     DEFAULT_SETTINGS[f"log_notify_{_cat}"] = "1"
 del _cat, _label
 
+# v3.6.0: bank-SMS auto-approval of card-to-card payments + owner
+# claim.  Everything here is admin-panel configurable by whoever
+# installs the bot; sms_webhook_secret is managed only from the
+# dedicated «پیامک بانکی» screen (never the generic editor) and
+# SMS_WEBHOOK_SECRET in .env is only a fallback.
+DEFAULT_SETTINGS.update({
+    "owner_tg_id": "",                # claimed BotFather-token owner
+    "sms_auto_enabled": "0",          # master switch
+    "sms_test_mode": "1",             # parse+report, never approve
+    "sms_match_window_minutes": "180",
+    "sms_card_last4": "",             # csv of destination card tails
+    "sms_sender_allowlist": "",       # csv of sender substrings
+    "sms_webhook_secret": "",         # generated in admin panel
+    "sms_last_status": "",            # last SMS result (admin screen)
+    "sms_last_at": "",
+})
+
 # --- Admin settings registry: every key, grouped, typed, validated ---
 SETTING_GROUPS = [
     ("identity", "🏷 هویت"),
@@ -1552,6 +1574,11 @@ SETTING_DEFS = {
     "stock_emergency_enabled": ("انبار اضطراری", "sales", "toggle"),
     "stock_national_enabled": ("انبار ملی", "sales", "toggle"),
     "receipt_duplicate_check": ("رسید تکراری", "payment", "toggle"),
+    "sms_auto_enabled": ("📩 پیامک بانکی: فعال", "payment", "toggle"),
+    "sms_test_mode": ("📩 پیامک: تست", "payment", "toggle"),
+    "sms_match_window_minutes": ("📩 پیامک: پنجره تطبیق", "payment", "int"),
+    "sms_card_last4": ("📩 پیامک: دم کارت‌ها", "payment", "text"),
+    "sms_sender_allowlist": ("📩 پیامک: فرستنده‌ها", "payment", "text"),
     "receipt_duplicate_block": ("مسدود رسید تکراری", "payment", "toggle"),
     "public_base_url": ("دامنه فروشگاه", "payment", "text"),
     "enabled_gateways": ("درگاه‌های فعال", "payment", "text"),
@@ -1626,6 +1653,7 @@ for _cat, _label in LOG_CATEGORIES:
 del _cat, _label
 SECRET_SETTING_KEYS = {k for k, v in SETTING_DEFS.items() if v[2] == "secret"}
 SECRET_SETTING_KEYS.add("bot_token_override")
+SECRET_SETTING_KEYS.add("sms_webhook_secret")
 
 
 def mask_secret(value):
@@ -2009,12 +2037,13 @@ class _LazyModule:
 
 
 panel_drivers = _LazyModule("panels")
+bank_sms = _LazyModule("bank_sms")
 qrgen = _LazyModule("qrgen")
 gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -2247,6 +2276,20 @@ MIGRATIONS.append((11, []))
 # (log_group_fail_notified, log_low_credit_alerted:<panel>,
 # log_expiry_summary_day); no table/column change.
 MIGRATIONS.append((12, []))
+
+# v3.6.0: bank-SMS auto-approval.  One row per received SMS
+# (fingerprint UNIQUE = replay/duplicate guard); raw SMS text is
+# never stored, only parsed fields + a hash.
+MIGRATIONS.append((13, [
+    "CREATE TABLE IF NOT EXISTS sms_events("
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " fingerprint TEXT UNIQUE NOT NULL, tracking TEXT DEFAULT '',"
+    " amount INTEGER NOT NULL DEFAULT 0, sender TEXT DEFAULT '',"
+    " source TEXT DEFAULT '', status TEXT NOT NULL DEFAULT '',"
+    " order_id INTEGER, created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_sms_events_created"
+    " ON sms_events(created_at)",
+]))
 
 COLUMN_ADDS = [
     ("users", "banned", "INTEGER NOT NULL DEFAULT 0"),
@@ -3410,6 +3453,250 @@ class ShopBot:
                     f"لینک اتصال:\n<code>{esc(link)}</code>")
         return "extended"
 
+    # -- bank-SMS auto-approval (v3.6.0) --------------------------------
+    def approve_order(self, order_id, actor=None):
+        """The one approval path shared by admin tap, web admin and
+        bank-SMS auto-approval: reserve handling, refund reversal,
+        provisioning/delivery and customer notification."""
+        order = self.db.one("SELECT * FROM orders WHERE id=?",
+                            (int(order_id),))
+        if not order:
+            return False, "سفارش پیدا نشد."
+        if order["kind"] == "reserve" and \
+                order["status"] == "pending_review":
+            cur = self.db.conn.execute(
+                "UPDATE orders SET status='reserved' WHERE id=? "
+                "AND status='pending_review'", (order["id"],))
+            self.db.conn.commit()
+            if cur.rowcount != 1:
+                return False, "این سفارش قبلاً بررسی شده است."
+            self.db.audit(actor, "reserve_approved",
+                          f"order={order['id']}")
+            self.notify(order["tg_id"],
+                        "✅ پرداخت رزرو تأیید شد؛ با پایان سرویس فعلی "
+                        "فعال می‌شود.")
+            self.log_order_event(order, "paid")
+            return True, "رزرو تأیید شد."
+        if order["status"] == "completed":
+            return True, "این سفارش قبلاً انجام شده است."
+        if order["status"] == "awaiting_receipt":
+            # Bank SMS arrived before the customer sent a receipt:
+            # the SMS itself is the payment proof.
+            self.db.run(
+                "UPDATE orders SET status='pending_review', "
+                "updated_at=? WHERE id=? AND "
+                "status='awaiting_receipt'",
+                (now_ts(), order["id"]))
+            order = self.db.one("SELECT * FROM orders WHERE id=?",
+                                (order["id"],))
+        if "refunded" in order.keys() and order["refunded"]:
+            cur = self.db.conn.execute(
+                "UPDATE users SET wallet=wallet-? WHERE tg_id=? "
+                "AND wallet>=?",
+                (order["amount"], order["tg_id"], order["amount"]))
+            self.db.conn.commit()
+            if cur.rowcount != 1:
+                return False, ("⚠️ این سفارش قبلاً به کیف پول کاربر "
+                               "برگشته و موجودی‌اش برای کسر دوباره "
+                               "کافی نیست؛ تأیید نشد.")
+            self.db.run("UPDATE orders SET refunded=0 WHERE id=?",
+                        (order["id"],))
+        ok, msg = self.provision_order(int(order_id), actor=actor)
+        if not ok and order["paid_via"] == "wallet":
+            self.db.run("UPDATE orders SET refunded=1 WHERE id=?",
+                        (order["id"],))
+            self.wallet_change(order["tg_id"], order["amount"],
+                               "بازگشت وجه سفارش ناموفق",
+                               order_id=order["id"])
+        return ok, msg
+
+    def sms_webhook_secret(self):
+        return (self.db.setting("sms_webhook_secret", "")
+                or getattr(self.cfg, "sms_webhook_secret", "") or "")
+
+    def sms_destination_tails(self):
+        """Destination card tails an SMS may legitimately name:
+        the admin-configured list, else the active payment cards."""
+        configured = [x for x in re.split(
+            r"[,\s]+", self.db.setting("sms_card_last4", ""))
+            if len(x) == 4 and x.isdigit()]
+        if configured:
+            return set(configured)
+        tails = {str(c["number"])[-4:] for c in self.active_cards()
+                 if len(str(c["number"])) >= 4}
+        legacy = self.db.setting("card_number", "")
+        if len(legacy) >= 4:
+            tails.add(legacy[-4:])
+        return tails
+
+    def _sms_record(self, fingerprint, parsed, sender, source,
+                    status, order_id=None):
+        try:
+            self.db.run(
+                "INSERT INTO sms_events(fingerprint,tracking,amount,"
+                "sender,source,status,order_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (fingerprint, parsed.get("tracking", ""),
+                 parsed.get("amount_toman", 0), str(sender)[:64],
+                 source, status, order_id, now_ts()))
+        except Exception:
+            pass  # duplicate fingerprint: already recorded
+        self.db.set_setting(
+            "sms_last_status",
+            f"{status} — {fmt_toman(parsed.get('amount_toman', 0))}"
+            + (f" — سفارش #{order_id}" if order_id else ""))
+        self.db.set_setting("sms_last_at", str(now_ts()))
+
+    def process_bank_sms(self, text, sender="", source="webhook",
+                         actor=None, preview=False):
+        """Match one bank deposit SMS to a pending card-to-card
+        order and (unless test mode / preview) approve it exactly
+        like an admin tap.  Returns a result dict; never raises
+        for bad input.  Safety: exact amount, exactly one
+        candidate inside the window, destination-tail check when
+        the SMS names one, fingerprint idempotency."""
+        parsed = bank_sms.parse_bank_sms(text or "")
+        if not parsed:
+            return {"status": "unparsed", "parsed": None,
+                    "message": "پیامک واریز بانکی تشخیص داده نشد."}
+        fingerprint = bank_sms.sms_fingerprint(text, parsed)
+        seen = self.db.one(
+            "SELECT * FROM sms_events WHERE fingerprint=?",
+            (fingerprint,))
+        if seen and seen["status"] in ("approved", "ambiguous",
+                                        "no_match", "card_mismatch"):
+            return {"status": "duplicate", "parsed": parsed,
+                    "order_id": seen["order_id"],
+                    "message": "این پیامک قبلاً پردازش شده است."}
+        allowlist = [x.strip() for x in re.split(
+            r"[,،\n]+", self.db.setting("sms_sender_allowlist", ""))
+            if x.strip()]
+        if allowlist and sender and not any(
+                item in str(sender) for item in allowlist):
+            self._sms_record(fingerprint, parsed, sender, source,
+                             "sender_rejected")
+            return {"status": "sender_rejected", "parsed": parsed,
+                    "message": "فرستنده پیامک در لیست مجاز نیست."}
+        tails = self.sms_destination_tails()
+        # A named CARD tail must be one of the shop cards.  An
+        # ACCOUNT tail is a different number space: only check it
+        # when the admin explicitly configured tails to check.
+        named_tail = parsed.get("card_last4") or ""
+        if not named_tail and self.db.setting("sms_card_last4", ""):
+            named_tail = parsed.get("account_tail") or ""
+        if tails and named_tail and named_tail not in tails:
+            self._sms_record(fingerprint, parsed, sender, source,
+                             "card_mismatch")
+            self.alert_admins(
+                "📩 پیامک واریز با کارت مقصد نامطابق رسید؛ "
+                f"مبلغ {fmt_toman(parsed['amount_toman'])}، "
+                f"کارت ****{named_tail} — تأیید خودکار انجام نشد.")
+            return {"status": "card_mismatch", "parsed": parsed,
+                    "message": "کارت مقصد پیامک با کارت‌های فروشگاه "
+                               "یکی نیست؛ تأیید نشد."}
+        try:
+            window = int(self.db.setting(
+                "sms_match_window_minutes", "180") or 180)
+        except ValueError:
+            window = 180
+        since = now_ts() - max(1, window) * 60
+        candidates = self.db.all(
+            "SELECT * FROM orders WHERE amount=? AND paid_via='card' "
+            "AND status IN ('pending_review','awaiting_receipt') "
+            "AND updated_at>=? ORDER BY id",
+            (parsed["amount_toman"], since))
+        base = {"parsed": parsed, "candidates": [c["id"]
+                                                 for c in candidates]}
+        if not candidates:
+            self._sms_record(fingerprint, parsed, sender, source,
+                             "no_match")
+            return {**base, "status": "no_match",
+                    "message": "سفارش منتظر پرداختی با این مبلغ "
+                               "پیدا نشد؛ فقط ثبت شد."}
+        if len(candidates) > 1:
+            self._sms_record(fingerprint, parsed, sender, source,
+                             "ambiguous")
+            ids = "، ".join(f"#{c['id']}" for c in candidates)
+            self.alert_admins(
+                "📩 پیامک واریز "
+                f"{fmt_toman(parsed['amount_toman'])} رسید ولی "
+                f"{len(candidates)} سفارش هم‌مبلغ منتظر است "
+                f"({ids})؛ برای امنیت تأیید خودکار نشد. "
+                "از «رسیدها» دستی تأیید کنید.")
+            self.send_log(
+                "receipts",
+                "📩 پیامک بانکی مبهم — "
+                f"{fmt_toman(parsed['amount_toman'])}، "
+                f"سفارش‌های هم‌مبلغ: {ids}؛ تأیید خودکار نشد.")
+            return {**base, "status": "ambiguous",
+                    "message": f"چند سفارش هم‌مبلغ منتظر است ({ids})؛ "
+                               "تأیید خودکار نشد."}
+        order = candidates[0]
+        test_mode = preview or \
+            self.db.setting("sms_test_mode", "1") == "1" or \
+            self.db.setting("sms_auto_enabled", "0") != "1"
+        if test_mode:
+            self._sms_record(fingerprint, parsed, sender, source,
+                             "test_match", order["id"])
+            return {**base, "status": "test_match",
+                    "order_id": order["id"],
+                    "message": (f"🧪 حالت تست: پیامک با سفارش "
+                                f"#{order['id']} "
+                                f"({fmt_toman(parsed['amount_toman'])}) "
+                                "تطبیق خورد؛ تأیید انجام نشد.")}
+        # Claim the fingerprint BEFORE approving so a webhook
+        # retry racing us can never approve twice.
+        claimed = False
+        try:
+            self.db.run(
+                "INSERT INTO sms_events(fingerprint,tracking,amount,"
+                "sender,source,status,order_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (fingerprint, parsed.get("tracking", ""),
+                 parsed["amount_toman"], str(sender)[:64], source,
+                 "approved", order["id"], now_ts()))
+            claimed = True
+        except Exception:
+            # A prior test-mode/preview row may be upgraded once.
+            cur = self.db.conn.execute(
+                "UPDATE sms_events SET status='approved', order_id=? "
+                "WHERE fingerprint=? AND status='test_match'",
+                (order["id"], fingerprint))
+            self.db.conn.commit()
+            claimed = cur.rowcount == 1
+        if not claimed:
+            return {**base, "status": "duplicate",
+                    "order_id": order["id"],
+                    "message": "این پیامک قبلاً پردازش شده است."}
+        ok, msg = self.approve_order(order["id"], actor=actor)
+        if not ok:
+            self.db.run(
+                "UPDATE sms_events SET status='approve_failed' "
+                "WHERE fingerprint=?", (fingerprint,))
+            self.alert_admins(
+                f"📩 پیامک بانکی سفارش #{order['id']} تطبیق خورد "
+                f"ولی تحویل ناموفق بود: {esc(msg)}")
+            return {**base, "status": "approve_failed",
+                    "order_id": order["id"], "message": msg}
+        self.db.audit(actor, "sms_auto_approved",
+                      f"order={order['id']} "
+                      f"amount={parsed['amount_toman']}")
+        tracking = parsed.get("tracking") or "—"
+        self.send_log(
+            "receipts",
+            "✅ تأیید خودکار با پیامک بانکی\n"
+            f"سفارش: #{order['id']}\n"
+            f"مبلغ: {fmt_toman(parsed['amount_toman'])}\n"
+            f"پیگیری: <code>{esc(tracking)}</code>")
+        self._sms_record(fingerprint, parsed, sender, source,
+                         "approved", order["id"])
+        return {**base, "status": "approved",
+                "order_id": order["id"],
+                "message": (f"✅ تأیید خودکار با پیامک بانکی: سفارش "
+                            f"#{order['id']} "
+                            f"({fmt_toman(parsed['amount_toman'])}) "
+                            "تأیید و تحویل شد.")}
+
     def _after_completed(self, order):
         # Referral reward on first completed purchase.
         if order["kind"] in ("buy", "admin_create") and order["amount"] > 0:
@@ -3903,12 +4190,16 @@ class ShopBot:
         except Exception:
             pass
 
+    def _extra_admin_ids(self):
+        return [int(x) for x in re.split(
+            r"[,\s]+", self.db.setting("extra_admin_ids", ""))
+            if x.isdigit()]
+
     def admin_ids(self):
-        extra = self.db.setting("extra_admin_ids", "")
-        ids = set(self.cfg.admin_ids)
-        for part in re.split(r"[,\s]+", extra):
-            if part.isdigit():
-                ids.add(int(part))
+        ids = set(self.cfg.admin_ids) | set(self._extra_admin_ids())
+        owner = self.db.setting("owner_tg_id", "")
+        if owner.isdigit():
+            ids.add(int(owner))
         return ids
 
     def is_admin(self, tg_id):
@@ -3922,10 +4213,60 @@ class ShopBot:
         return self.db.setting("brand_name") or self.cfg.brand
 
     def owner_id(self):
+        """The bot owner: the claimed BotFather-token owner when
+        set, else the first .env admin (bootstrap/existing
+        installs), else the first panel-added admin.  None only
+        on a fresh install nobody has claimed yet."""
+        claimed = self.db.setting("owner_tg_id", "")
+        if claimed.isdigit():
+            return int(claimed)
         ordered = getattr(self.cfg, "admin_ids_ordered", None) or []
         if ordered:
             return ordered[0]
-        return min(self.cfg.admin_ids) if self.cfg.admin_ids else None
+        if self.cfg.admin_ids:
+            return min(self.cfg.admin_ids)
+        extra = self._extra_admin_ids()
+        return extra[0] if extra else None
+
+    def claim_owner(self, tg_id, code=""):
+        """Fresh-install ownership claim (v3.6.0): the person who
+        owns the BotFather token starts the bot first and becomes
+        owner.  When the installer generated a one-time setup
+        code, that code is required (/claim CODE).  Existing
+        installs (owner/.env/panel admins already present) can
+        never be re-claimed."""
+        if self.owner_id() is not None:
+            return False, "این ربات از قبل صاحب دارد."
+        stored = self.db.meta_get("setup_code_hash")
+        expiry = int(self.db.meta_get("setup_code_expiry", "0") or 0)
+        if stored and expiry >= now_ts():
+            digest = hashlib.sha256(
+                (code or "").encode()).hexdigest() if code else ""
+            if digest != stored:
+                return False, ("برای صاحب‌شدن کد راه‌اندازی لازم است: "
+                               "<code>/claim کد</code>")
+            self.db.meta_set("setup_code_hash", "")
+        self.db.set_setting("owner_tg_id", str(int(tg_id)))
+        self.db.ensure_user(int(tg_id))
+        self.db.audit(tg_id, "owner_claimed")
+        return True, "شما صاحب ربات شدید."
+
+    def transfer_ownership(self, actor, new_owner_id):
+        if actor != self.owner_id():
+            return False, "فقط صاحب ربات می‌تواند مالکیت را منتقل کند."
+        if not str(new_owner_id).isdigit() or int(new_owner_id) <= 0:
+            return False, "آیدی عددی معتبر نیست."
+        new_owner_id = int(new_owner_id)
+        if new_owner_id == actor:
+            return False, "این کاربر همین حالا صاحب ربات است."
+        self.db.set_setting("owner_tg_id", str(new_owner_id))
+        self.db.ensure_user(new_owner_id)
+        self.db.audit(actor, "ownership_transferred",
+                      f"to={new_owner_id}")
+        self.notify(new_owner_id,
+                    "👑 مالکیت ربات به شما منتقل شد؛ شما صاحب ربات و "
+                    "پنل مدیریت هستید. /admin")
+        return True, "مالکیت منتقل شد."
 
     def add_admin(self, actor, tg_id):
         if not str(tg_id).isdigit() or int(tg_id) <= 0:
@@ -3945,7 +4286,9 @@ class ShopBot:
     def remove_admin(self, actor, tg_id):
         tg_id = int(tg_id)
         if tg_id == self.owner_id():
-            return False, "ادمین اصلی (مالک) قابل حذف نیست."
+            return False, "صاحب ربات قابل حذف نیست."
+        if actor != self.owner_id():
+            return False, "فقط صاحب ربات می‌تواند ادمین حذف کند."
         if tg_id in self.cfg.admin_ids:
             return False, "این ادمین در تنظیمات اولیه (.env) است و از پنل حذف نمی‌شود."
         extra = [x for x in re.split(r"[,\s]+",
@@ -6725,6 +7068,42 @@ class ShopBot:
         user = self.db.ensure_user(tg_id, username, first_name, referred_by)
         if not existed:
             self.log_new_user(user)
+        # v3.6.0 owner claim: fresh install, BotFather token owner
+        # starts first and becomes owner (locked afterwards).
+        _cmd0 = text.split()[0].split("@")[0].lower() if text else ""
+        if _cmd0 == "/claim" and self.owner_id() is None:
+            code = text.split()[1] if len(text.split()) > 1 else ""
+            ok, message = self.claim_owner(tg_id, code)
+            if ok:
+                self.tg.send_message(
+                    chat_id,
+                    "👑 <b>شما صاحب ربات شدید.</b>\n"
+                    "پنل مدیریت کامل در اختیار شماست؛ پنل، پلن، "
+                    "قیمت، کارت پرداخت و پیامک بانکی را از همان‌جا "
+                    "تنظیم کنید.",
+                    kb([[("🛠 پنل مدیریت", "admin")],
+                        [("🚀 راه‌اندازی", "adm_sec_setup")]]))
+            else:
+                self.tg.send_message(chat_id, "⚠️ " + message)
+            return
+        if _cmd0 == "/start" and self.owner_id() is None:
+            ok, message = self.claim_owner(tg_id)
+            if ok:
+                self.tg.send_message(
+                    chat_id,
+                    "👑 <b>شما صاحب ربات شدید.</b>\n"
+                    "چون اولین نفری هستید که ربات تازه‌نصب‌شده را "
+                    "استارت کردید، مالک و مدیر کامل آن شدید. "
+                    "همه‌چیز از پنل مدیریت تنظیم می‌شود.",
+                    kb([[("🛠 پنل مدیریت", "admin")],
+                        [("🚀 راه‌اندازی", "adm_sec_setup")]]))
+                return
+            self.tg.send_message(
+                chat_id,
+                "🔑 این ربات هنوز صاحب ندارد و کد راه‌اندازی "
+                "می‌خواهد؛ صاحب توکن BotFather باید دستور "
+                "<code>/claim کد</code> را بفرستد.")
+            return
         if user["banned"] and not self.is_admin(tg_id):
             self.tg.send_message(chat_id, "⛔ دسترسی شما به ربات محدود شده است.")
             return
@@ -6799,6 +7178,19 @@ class ShopBot:
             return self.show_orders(chat_id, user)
         if cmd == "/agent":
             return self.show_agent_panel(chat_id, user)
+        # Bank-SMS fallback (no inbound port needed): an admin
+        # forwarding/pasting the bank deposit SMS in private chat
+        # auto-matches and approves the pending card order.
+        if text and self.is_admin(tg_id) and \
+                not (user["state"] or "").startswith("adm_") and \
+                bank_sms.parse_bank_sms(text):
+            result = self.process_bank_sms(
+                text, source="telegram", actor=tg_id)
+            self.tg.send_message(
+                chat_id, result["message"],
+                kb([[("📩 پیامک بانکی", "adm_sms")],
+                    [("🧾 رسیدها", "adm_receipts")]]))
+            return
         # Reply-keyboard menu presses arrive as plain text with the
         # button's (possibly renamed) label. Route them like inline
         # callbacks, except mid-admin-flow where the text is input.
@@ -6863,6 +7255,18 @@ class ShopBot:
         text = (msg.get("text") or "").strip()
         cmd = text.split()[0].split("@")[0].lower() if text else ""
         if cmd not in ("/setlog", "/unsetlog"):
+            # Bank-SMS fallback: an admin forwarding the bank SMS
+            # into the private log group auto-matches/approves.
+            if text and self.is_admin(tg_id) and \
+                    self.log_group_id() == chat.get("id") and \
+                    bank_sms.parse_bank_sms(text):
+                result = self.process_bank_sms(
+                    text, source="telegram_group", actor=tg_id)
+                try:
+                    self.tg.send_message(chat.get("id"),
+                                         result["message"])
+                except Exception:
+                    pass
             return
         if not self.is_admin(tg_id):
             return  # silent: do not confirm admin-only commands
@@ -6897,8 +7301,12 @@ class ShopBot:
         if str(tg_id) not in extra:
             extra.append(str(tg_id))
         self.db.set_setting("extra_admin_ids", ",".join(extra))
+        if not self.db.setting("owner_tg_id", "").isdigit() and \
+                not self.cfg.admin_ids:
+            self.db.set_setting("owner_tg_id", str(tg_id))
         self.db.audit(tg_id, "setup_admin_claimed")
-        self.tg.send_message(chat_id, "✅ شما به‌عنوان ادمین ثبت شدید. /admin")
+        self.tg.send_message(
+            chat_id, "👑 شما صاحب ربات و ادمین ثبت شدید. /admin")
 
     # -- customer flows -----------------------------------------------------
     def shop_kind_counts(self):
@@ -10501,6 +10909,7 @@ class ShopBot:
             items.insert(0, ("🔔 گروه لاگ مدیریت", "adm_loggroup"))
         if group == "payment":
             items.append(("💳 کارت‌ها", "adm_cards"))
+            items.insert(0, ("📩 پیامک بانکی (تأیید خودکار)", "adm_sms"))
         if group == "media":
             items += [("🖼 بنر شروع", "adm_media:banner_start"),
                       ("🖼 بنر محصولات", "adm_media:banner_products"),
@@ -10602,8 +11011,84 @@ class ShopBot:
                 row.append(("🗑 حذف", f"adm_admin_remove:{admin_id}"))
             rows.append(row)
         rows.append([("➕ ادمین جدید", "adm_admin_add")])
+        rows.append([("👑 انتقال مالکیت ربات", "adm_owner_transfer")])
         rows.append([("🔙 داشبورد", "admin"), ("🏠 خانه", "home")])
-        self.tg.send_message(chat_id, "🛠 مدیریت ← 🔧 سیستم ← 👑 <b>ادمین‌های ربات</b>", kb(rows))
+        self.tg.send_message(
+            chat_id,
+            "🛠 مدیریت ← 🔧 سیستم ← 👑 <b>ادمین‌های ربات</b>\n"
+            "صاحب ربات (مالک توکن BotFather) دسترسی کامل دارد؛ "
+            "ادمین‌های کمکی نمی‌توانند مالک را حذف یا مالکیت را "
+            "منتقل کنند.", kb(rows))
+
+    def admin_sms(self, chat_id, note=""):
+        """تنظیمات ← 💳 پرداخت ← 📩 پیامک بانکی: everything the
+        installer needs, no .env editing."""
+        enabled = self.db.setting("sms_auto_enabled", "0") == "1"
+        test_mode = self.db.setting("sms_test_mode", "1") == "1"
+        secret = self.sms_webhook_secret()
+        base = (self.db.setting("public_base_url", "") or "").rstrip("/")
+        webhook = f"{base}/sms-webhook" if base else "/sms-webhook"
+        last_status = self.db.setting("sms_last_status", "")
+        last_at = self.db.setting("sms_last_at", "")
+        lines = ["🛠 مدیریت ← ⚙️ تنظیمات ← 💳 پرداخت ← "
+                 "📩 <b>تأیید خودکار پیامک بانکی</b>"]
+        if note:
+            lines.append(note)
+        lines += [
+            f"وضعیت: {'✅ فعال' if enabled else '⛔ غیرفعال'}"
+            + (" (🧪 حالت تست: فقط گزارش، بدون تأیید)"
+               if enabled and test_mode else ""),
+            f"پنجره تطبیق: {esc(self.db.setting('sms_match_window_minutes', '180'))} دقیقه",
+            "کارت‌های مقصد: " + (", ".join(
+                f"****{t}" for t in sorted(
+                    self.sms_destination_tails())) or "—"),
+            f"آخرین پیامک: {esc(last_status) if last_status else 'هنوز پیامکی نرسیده'}",
+            "",
+            "📘 <b>چطور کار می‌کند؟</b>",
+            "مشتری کارت‌به‌کارت می‌زند؛ پیامک واریز بانک که برسد، "
+            "ربات مبلغ را با سفارش منتظر تطبیق می‌دهد و خودش "
+            "تأیید و تحویل می‌کند. اگر چند سفارش هم‌مبلغ باشد، "
+            "برای امنیت تأیید نمی‌کند و به شما هشدار می‌دهد.",
+            "",
+            "📱 <b>راه ۱ — خودکار با گوشی:</b> روی گوشی‌ای که سیم‌کارت "
+            "بانکی در آن است یک اپ فوروارد پیامک نصب کنید "
+            "(MacroDroid / Tasker / SMS Forwarder)، قانون بسازید: "
+            "پیامک‌های بانک ← ارسال POST به آدرس زیر با هدر "
+            "<code>X-SMS-Secret</code> و بدنه JSON شامل "
+            "<code>from</code> و <code>text</code>.",
+            f"آدرس وب‌هوک: <code>{esc(webhook)}</code>",
+            "کلید محرمانه: " + (f"<code>{esc(secret)}</code>"
+                                 if secret else
+                                 "هنوز ساخته نشده؛ دکمه زیر را بزنید."),
+            "اگر دامنه HTTPS ندارید، «دامنه فروشگاه» را در تنظیمات "
+            "پرداخت بگذارید تا آدرس کامل نمایش داده شود؛ یا از راه ۲ "
+            "استفاده کنید.",
+            "",
+            "✉️ <b>راه ۲ — بدون دامنه:</b> پیامک بانک را همین‌جا در "
+            "چت خصوصی ربات (یا گروه لاگ) فوروارد کنید؛ ربات خودش "
+            "تطبیق و تأیید می‌کند.",
+            "",
+            "⚠️ اول با حالت تست و یک پرداخت کوچک امتحان کنید، بعد "
+            "حالت تست را خاموش کنید.",
+        ]
+        rows = [
+            [(f"{'✅' if enabled else '⛔'} تأیید خودکار پیامک",
+              "adm_sms_toggle:sms_auto_enabled"),
+             (f"{'🧪' if test_mode else '✅'} حالت تست: "
+              f"{'روشن' if test_mode else 'خاموش'}",
+              "adm_sms_toggle:sms_test_mode")],
+            [("🧪 تست پیامک", "adm_sms_test"),
+             ("🔑 ساخت/تغییر کلید وب‌هوک", "adm_sms_secret")],
+            [("⏱ پنجره تطبیق (دقیقه)",
+              "adm_setting:sms_match_window_minutes"),
+             ("💳 ۴ رقم آخر کارت‌ها", "adm_setting:sms_card_last4")],
+            [("📨 فرستنده‌های مجاز",
+              "adm_setting:sms_sender_allowlist"),
+             ("💳 کارت‌ها", "adm_cards")],
+            [("🔙 پرداخت", "adm_settings_group:payment"),
+             ("🏠 داشبورد", "admin")],
+        ]
+        self.tg.send_message(chat_id, "\n".join(lines), kb(rows))
 
     def admin_cards(self, chat_id):
         cards = self.db.all("SELECT * FROM cards ORDER BY sort, id")
@@ -11177,6 +11662,51 @@ class ShopBot:
             self.db.audit(tg_id, "code_add", code)
             self.tg.send_message(chat_id, "✅ کد ساخته شد.")
             return self.admin_codes(chat_id)
+        if state == "adm_sms_test":
+            self.db.set_state(tg_id, "")
+            parsed = bank_sms.parse_bank_sms(text)
+            if not parsed:
+                return self.admin_sms(
+                    chat_id, "⚠️ پیامک واریز بانکی تشخیص داده نشد.")
+            result = self.process_bank_sms(
+                text, source="telegram_test", actor=tg_id,
+                preview=True)
+            detail = (
+                f"🧪 نتیجه تست پیامک:\n"
+                f"مبلغ: {fmt_toman(parsed['amount_toman'])}\n"
+                + (f"بانک: {esc(parsed['bank'])}\n"
+                   if parsed.get("bank") else "")
+                + (f"کارت مقصد: ****{parsed['card_last4']}\n"
+                   if parsed.get("card_last4") else "")
+                + (f"پیگیری: <code>{esc(parsed['tracking'])}</code>\n"
+                   if parsed.get("tracking") else "")
+                + result["message"])
+            live = self.db.setting("sms_auto_enabled", "0") == "1" \
+                and self.db.setting("sms_test_mode", "1") != "1"
+            if live and result["status"] == "test_match":
+                self.db.set_state(tg_id, "adm_sms_confirm",
+                                  {"sms_text": text})
+                self.tg.send_message(
+                    chat_id, detail + "\n\nتأیید واقعی انجام شود؟",
+                    kb([[("✅ بله، تأیید کن", "adm_sms_do", "success"),
+                         ("لغو", "adm_sms")]]))
+                return
+            return self.admin_sms(chat_id, detail)
+        if state == "adm_owner_transfer":
+            self.db.set_state(tg_id, "")
+            raw = normalize_digits(text).strip()
+            if not raw.isdigit():
+                self.tg.send_message(
+                    chat_id, "⚠️ آیدی عددی معتبر بفرستید.")
+                return self.admin_admins(chat_id)
+            self.tg.send_message(
+                chat_id,
+                f"👑 مالکیت ربات به <code>{raw}</code> منتقل شود؟ "
+                "او صاحب کامل ربات و پنل مدیریت می‌شود.",
+                kb([[("👑 بله، منتقل کن",
+                      f"adm_owner_transfer_confirm:{raw}", "danger"),
+                     ("لغو", "adm_admins")]]))
+            return
         if state == "adm_loggroup_id":
             raw = normalize_digits(text).strip().replace(" ", "")
             try:
@@ -11427,7 +11957,7 @@ class ShopBot:
                       "referral", "test", "custom_plan", "wheel") or \
                 (action.startswith(("builder_", "adm_")) and action not in
                  ("builder_renew_confirm", "builder_transfer_confirm",
-                  "adm_builder_broadcast_confirm",
+                  "adm_builder_broadcast_confirm", "adm_sms_do",
                   "wallet_transfer_confirm") and
                  not action.startswith("adm_cpw")):
             if (user["state"] or "") not in ("", "discount_ready"):
@@ -12067,45 +12597,9 @@ class ShopBot:
         if action == "adm_stats":
             return self.admin_stats_detail(chat_id)
         if action == "adm_approve":
-            order = self.db.one("SELECT * FROM orders WHERE id=?", (int(parts[1]),))
-            if order and order["kind"] == "reserve" and \
-                    order["status"] == "pending_review":
-                self.db.run("UPDATE orders SET status='reserved' WHERE id=?",
-                            (order["id"],))
-                self.db.audit(tg_id, "reserve_approved", f"order={order['id']}")
-                self.notify(order["tg_id"],
-                            "✅ پرداخت رزرو تأیید شد؛ با پایان سرویس فعلی فعال می‌شود.")
-                self.log_order_event(order, "paid")
-                self._update_receipt_message(
-                    f"✅ تأیید شد (رزرو) — ادمین <code>{tg_id}</code>")
-                self.tg.send_message(chat_id, "✅ رزرو تأیید شد.")
-                return
             order = self.db.one("SELECT * FROM orders WHERE id=?",
                                 (int(parts[1]),))
-            if order and order["status"] == "completed":
-                self._update_receipt_message("✅ قبلاً انجام شده است.")
-                self.tg.send_message(chat_id, "این سفارش قبلاً انجام شده است.")
-                return
-            if order and "refunded" in order.keys() and order["refunded"]:
-                cur = self.db.conn.execute(
-                    "UPDATE users SET wallet=wallet-? WHERE tg_id=? "
-                    "AND wallet>=?",
-                    (order["amount"], order["tg_id"], order["amount"]))
-                self.db.conn.commit()
-                if cur.rowcount != 1:
-                    self.tg.send_message(
-                        chat_id, "⚠️ این سفارش قبلاً به کیف پول کاربر برگشته "
-                        "و موجودی‌اش برای کسر دوباره کافی نیست؛ تأیید نشد.")
-                    return
-                self.db.run("UPDATE orders SET refunded=0 WHERE id=?",
-                            (order["id"],))
-            ok, msg = self.provision_order(int(parts[1]), actor=tg_id)
-            if not ok and order and order["paid_via"] == "wallet":
-                self.db.run("UPDATE orders SET refunded=1 WHERE id=?",
-                            (order["id"],))
-                self.wallet_change(order["tg_id"], order["amount"],
-                                   "بازگشت وجه سفارش ناموفق",
-                                   order_id=order["id"])
+            ok, msg = self.approve_order(int(parts[1]), actor=tg_id)
             if ok:
                 self._update_receipt_message(
                     f"✅ تأیید شد — ادمین <code>{tg_id}</code>")
@@ -12477,6 +12971,57 @@ class ShopBot:
         if action == "adm_admin_remove_confirm":
             ok, message = self.remove_admin(tg_id, int(parts[1]))
             self.tg.send_message(chat_id, ("✅ " if ok else "⚠️ ") + esc(message))
+            return self.admin_admins(chat_id)
+        if action == "adm_sms":
+            return self.admin_sms(chat_id)
+        if action == "adm_sms_toggle":
+            key = parts[1]
+            if key in ("sms_auto_enabled", "sms_test_mode"):
+                current = self.db.setting(
+                    key, "1" if key == "sms_test_mode" else "0")
+                self.db.set_setting(
+                    key, "0" if current == "1" else "1")
+                self.db.audit(tg_id, "sms_setting", key)
+            return self.admin_sms(chat_id)
+        if action == "adm_sms_secret":
+            self.db.set_setting("sms_webhook_secret",
+                                secrets.token_urlsafe(24))
+            self.db.audit(tg_id, "sms_secret_rotated")
+            return self.admin_sms(
+                chat_id, "🔑 کلید جدید ساخته شد؛ در اپ فوروارد "
+                         "پیامک هم همین را بگذارید.")
+        if action == "adm_sms_test":
+            self.db.set_state(tg_id, "adm_sms_test")
+            self.tg.send_message(
+                chat_id,
+                "🧪 متن یک پیامک واریز بانکی را بفرستید تا تجزیه و "
+                "تطبیقش را نشان بدهم (بدون تأیید):")
+            return
+        if action == "adm_sms_do":
+            data = self.db.state_data(user)
+            text = data.get("sms_text", "")
+            self.db.set_state(tg_id, "")
+            if not text:
+                return self.admin_sms(chat_id, "⚠️ پیامکی در انتظار نیست.")
+            result = self.process_bank_sms(
+                text, source="telegram_test", actor=tg_id)
+            return self.admin_sms(chat_id, result["message"])
+        if action == "adm_owner_transfer":
+            if tg_id != self.owner_id():
+                self.tg.send_message(
+                    chat_id, "⚠️ فقط صاحب ربات می‌تواند مالکیت را "
+                             "منتقل کند.")
+                return self.admin_admins(chat_id)
+            self.db.set_state(tg_id, "adm_owner_transfer")
+            self.tg.send_message(
+                chat_id,
+                "👑 آیدی عددی تلگرام مالک جدید را بفرستید:")
+            return
+        if action == "adm_owner_transfer_confirm":
+            ok, message = self.transfer_ownership(
+                tg_id, int(parts[1]))
+            self.tg.send_message(
+                chat_id, ("✅ " if ok else "⚠️ ") + esc(message))
             return self.admin_admins(chat_id)
         if action == "adm_cards":
             return self.admin_cards(chat_id)

@@ -260,7 +260,7 @@ class TestMigrationBackCompat(unittest.TestCase):
         plan = db.one("SELECT * FROM plans")
         self.assertEqual(botmod.plan_kind_of(plan), "metered")
         self.assertEqual(plan["devices"], 1)
-        self.assertEqual(db.meta_get("schema_version"), "12")
+        self.assertEqual(db.meta_get("schema_version"), "13")
         # re-running migration is idempotent
         botmod.migrate(db)
         self.assertEqual(db.one(

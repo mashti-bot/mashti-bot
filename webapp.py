@@ -281,6 +281,7 @@ class WebApp:
         self.gateways = gateways_module
         self.lock = threading.RLock()
         self._login_failures = {}   # ip -> [timestamps]
+        self._sms_hits = {}         # ip -> [timestamps] (webhook)
 
     # -- auth helpers -----------------------------------------------------
 
@@ -695,6 +696,52 @@ class WebApp:
 
     # -- payment gateway callbacks -------------------------------------------
 
+    def sms_webhook(self, headers, params, ip="?"):
+        """POST /sms-webhook (v3.6.0): an SMS-forwarder app on the
+        phone with the bank SIM posts the deposit SMS here.
+        Auth: X-SMS-Secret header, Authorization: Bearer, or
+        ?secret= / body secret — constant-time compared with the
+        admin-panel secret (SMS_WEBHOOK_SECRET .env fallback).
+        Body JSON or form: from/sender + text/body/message.
+        Always answers ok:true for authenticated posts (even
+        unparsed/no-match) so forwarders do not retry-storm;
+        idempotency lives in ShopBot.process_bank_sms."""
+        expected = self.shop.sms_webhook_secret()
+        supplied = (headers.get("X-SMS-Secret", "")
+                    or headers.get("x-sms-secret", ""))
+        if not supplied:
+            auth = headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        if not supplied:
+            supplied = str(params.get("secret", "") or "")
+        if not expected or not supplied or not hmac.compare_digest(
+                str(supplied), str(expected)):
+            raise ApiError(401, "unauthorized")
+        now = time.time()
+        hits = [t for t in self._sms_hits.get(ip, [])
+                if now - t < 60]
+        if len(hits) >= 30:
+            raise ApiError(429, "rate limited")
+        hits.append(now)
+        self._sms_hits[ip] = hits
+        text = ""
+        for key in ("text", "body", "message", "sms", "content"):
+            if params.get(key):
+                text = str(params[key])
+                break
+        sender = ""
+        for key in ("from", "sender", "address", "number"):
+            if params.get(key):
+                sender = str(params[key])
+                break
+        if not text or len(text) > 4000:
+            return {"ok": True, "status": "ignored"}
+        result = self.shop.process_bank_sms(
+            text, sender=sender, source="webhook")
+        return {"ok": True, "status": result["status"],
+                "order_id": result.get("order_id")}
+
     def gateway_callback(self, name, params):
         """Verify a gateway callback and provision idempotently.
 
@@ -923,6 +970,39 @@ def make_handler(app: WebApp):
             path = split.path.rstrip("/") or "/"
             query = {k: v[0] for k, v in
                      urllib.parse.parse_qs(split.query).items()}
+
+            if path == "/sms-webhook" or \
+                    path.startswith("/sms-webhook/"):
+                if method != "POST":
+                    raise ApiError(405, "روش مجاز نیست.")
+                params = dict(query)
+                if len(path) > len("/sms-webhook/"):
+                    # path-secret form: /sms-webhook/<secret>
+                    params.setdefault(
+                        "secret",
+                        urllib.parse.unquote(
+                            path[len("/sms-webhook/"):]))
+                raw = self._read_body()
+                if len(raw) > 16384:
+                    raise ApiError(413, "بدنه بیش از حد بزرگ است.")
+                content_type = (self.headers.get("Content-Type")
+                                or "").split(";")[0].strip().lower()
+                if raw and content_type == "application/json":
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        raise ApiError(400, "بدنه نامعتبر است.") \
+                            from None
+                    if isinstance(body, dict):
+                        params.update(body)
+                elif raw:
+                    params.update({k: v[0] for k, v in urllib.parse
+                                   .parse_qs(raw.decode(
+                                       "utf-8", "replace")).items()})
+                ip = self.client_address[0] \
+                    if self.client_address else "?"
+                return self._json(200, app.sms_webhook(
+                    self.headers, params, ip))
 
             if path.startswith("/callback/"):
                 name = path[len("/callback/"):]
