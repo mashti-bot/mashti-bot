@@ -309,9 +309,9 @@ class TestCustomBuy(unittest.TestCase):
         self.shop.db.set_setting("custom_rounding_toman", "1000")
         nonce = custom_flow_to_preview(self.shop, "proxy", "۲٫۵", 30)
         preview = self.tg.messages[-1][1]
-        self.assertIn("2.5 گیگ × 10,000 تومان", preview)
+        self.assertIn("2.5 گیگ × ۱۰,۰۰۰ تومان", preview)
         self.assertIn("30 روز", preview)
-        self.assertIn("25,000 تومان", preview)
+        self.assertIn("۲۵,۰۰۰ تومان", preview)
         before = wallet(self.shop)
         callback(self.shop, USER, f"custom_pay:wallet:{nonce}")
         service = self.shop.db.one("SELECT * FROM services")
@@ -389,7 +389,7 @@ class TestCustomBuy(unittest.TestCase):
         self.shop.db.set_state(USER, "discount_ready",
                                {"discount_code": "OFF20"})
         nonce = custom_flow_to_preview(self.shop, "proxy", "10", 30)
-        self.assertIn("80,000 تومان", self.tg.messages[-1][1])
+        self.assertIn("۸۰,۰۰۰ تومان", self.tg.messages[-1][1])
         callback(self.shop, USER, f"custom_pay:wallet:{nonce}")
         code = self.shop.db.one("SELECT * FROM codes")
         self.assertEqual(code["used_count"], 1)
@@ -400,7 +400,7 @@ class TestCustomBuy(unittest.TestCase):
         text_msg(self.shop, "5")
         text_msg(self.shop, "۴۵")
         self.assertIn("45 روز", self.tg.messages[-1][1])
-        self.assertIn("50,000 تومان", self.tg.messages[-1][1])
+        self.assertIn("۵۰,۰۰۰ تومان", self.tg.messages[-1][1])
 
     def test_gb_out_of_range_reprompt(self):
         enable_custom(self.shop, "proxy", 10000, min_gb="2",
@@ -637,10 +637,10 @@ class TestShopUi(unittest.TestCase):
         self.shop.show_admin(ADMIN, admin)
         text = self.tg.messages[-1][1]
         self.assertIn("راه‌اندازی:", text)
-        self.assertIn("/۶", text.replace("6", "۶"))
+        self.assertIn("از ۶", text)
         self.assertIn("🚨 خراب", text)
         self.assertIn("✅ سالم", text)
-        self.assertIn("اعتبار ردوکس: 221 گیگ", text)
+        self.assertIn("اعتبار: ۲۲۱ گیگ", text)
 
     def test_schema_12_and_settings_seeded(self):
         self.assertEqual(self.shop.db.meta_get("schema_version"),

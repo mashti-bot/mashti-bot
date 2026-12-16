@@ -134,7 +134,7 @@ def esc(text) -> str:
 
 
 def fmt_toman(amount: int) -> str:
-    return f"{int(amount):,} تومان"
+    return fa_num(f"{int(amount):,}") + " تومان"
 
 
 def fmt_gb(num_bytes) -> str:
@@ -143,10 +143,10 @@ def fmt_gb(num_bytes) -> str:
     except (TypeError, ValueError):
         return "—"
     if value >= 100:
-        return f"{value:.0f} گیگ"
+        return fa_num(f"{value:.0f}") + " گیگ"
     if value >= 10:
-        return f"{value:.1f} گیگ"
-    return f"{value:.2f} گیگ"
+        return fa_num(f"{value:.1f}") + " گیگ"
+    return fa_num(f"{value:.2f}") + " گیگ"
 
 
 FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -155,6 +155,98 @@ FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 def fa_num(value) -> str:
     """Persian-digit rendering for admin dashboards (numbers only)."""
     return str(value).translate(FA_DIGITS)
+
+
+# --- bidi (RTL/LTR) helpers, v3.5.1 -------------------------------------
+# Telegram decides a paragraph's direction from its first strong
+# character; Persian lines starting with an emoji, a Latin brand or a
+# number render scrambled. RLM pins the line RTL, and Unicode isolates
+# keep Latin runs (brand, panel names, URLs, @usernames) in place.
+RLM = "\u200f"          # RIGHT-TO-LEFT MARK
+LRM = "\u200e"          # LEFT-TO-RIGHT MARK
+FSI = "\u2068"          # FIRST STRONG ISOLATE
+PDI = "\u2069"          # POP DIRECTIONAL ISOLATE
+_FA_RE = re.compile(r"[\u0600-\u06ff]")
+_LATIN_RUN_RE = re.compile(
+    r"https?://[^\s<>]+|@[A-Za-z0-9_]{3,}"
+    r"|[A-Za-z][A-Za-z0-9]*(?:[ ._/\-][A-Za-z0-9]+)*")
+_TAG_RE = re.compile(r"(<[^>]+>)")
+
+
+def isolate_ltr(text) -> str:
+    """Wrap a Latin run in Unicode isolates so it cannot scramble the
+    Persian around it. Persian-only text is returned unchanged."""
+    text = str(text if text is not None else "")
+    if not re.search(r"[A-Za-z@]", text) or FSI in text:
+        return text
+    return f"{FSI}{text}{PDI}"
+
+
+def rtl_line(text) -> str:
+    """Pin one line RTL when it contains Persian."""
+    text = str(text if text is not None else "")
+    if _FA_RE.search(text) and not text.startswith(RLM):
+        return RLM + text
+    return text
+
+
+def _bidi_segment(segment: str) -> str:
+    """Isolate Latin runs + Persian digits inside one non-tag text
+    segment that contains Persian. Long digit runs (card/phone/ids)
+    and #order numbers keep Latin digits for copy/paste."""
+    if not _FA_RE.search(segment):
+        return segment
+
+    def num_sub(m):
+        digits = m.group(0)
+        if len(re.sub(r"\D", "", digits)) >= 10:
+            return digits
+        return fa_num(digits)
+    segment = re.sub(r"(?<![#@\w/.:\-])\d[\d,]*(?:\.\d+)?(?![\w/])",
+                     num_sub, segment)
+    return _LATIN_RUN_RE.sub(
+        lambda m: m.group(0) if FSI in m.group(0)
+        else f"{FSI}{m.group(0)}{PDI}", segment)
+
+
+def bidi_normalize(text) -> str:
+    """Make every outgoing Persian message render correctly in
+    Telegram: RLM at each Persian line start, Latin runs isolated,
+    standalone numbers in Persian digits. HTML tags and <code>/<pre>
+    content (links, card numbers, configs) are left untouched."""
+    text = str(text if text is not None else "")
+    if not _FA_RE.search(text):
+        return text
+    parts, depth = [], 0
+    for part in _TAG_RE.split(text):
+        if part.startswith("<") and part.endswith(">"):
+            tag = part[1:].lstrip("/").split()[0].rstrip(">").lower() \
+                if len(part) > 2 else ""
+            if tag in ("code", "pre"):
+                depth += -1 if part.startswith("</") else 1
+                depth = max(0, depth)
+            parts.append(part)
+        elif depth:
+            parts.append(part)
+        else:
+            parts.append(_bidi_segment(part))
+    lines = []
+    for line in "".join(parts).split("\n"):
+        lines.append(rtl_line(line) if line.strip() else line)
+    return "\n".join(lines)
+
+
+def panel_display_name(name, ptype) -> str:
+    """«ردوکس» not «ردوکس (ردوکس (Redox))»: append the type label only
+    when the admin's panel name does not already say it."""
+    name = str(name or "").strip()
+    label = panel_drivers.panel_type_label(ptype)
+    fa_label = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
+    low = name.lower()
+    if (not name or fa_label in name or (ptype or "").lower() in low
+            or label.lower() in low):
+        return name or label
+    return f"{name} ({label})"
 
 
 EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -443,7 +535,7 @@ class Telegram:
         return body.get("result")
 
     def send_message(self, chat_id, text, reply_markup=None):
-        text = str(text if text is not None else "")
+        text = bidi_normalize(text)
         # Inline navigation: edit the tapped message in place.
         nav = self._nav_edit
         if nav and nav[0] == chat_id:
@@ -491,7 +583,7 @@ class Telegram:
     def send_photo(self, chat_id, photo, caption=None, reply_markup=None):
         self._nav_edit = None  # media breaks the edit-in-place chain
         return self.call("sendPhoto", chat_id=chat_id, photo=photo,
-                         caption=(caption or "")[:1024] or None,
+                         caption=bidi_normalize(caption or "")[:1024] or None,
                          parse_mode="HTML", reply_markup=reply_markup)
 
     def send_sticker(self, chat_id, sticker):
@@ -499,7 +591,8 @@ class Telegram:
 
     def send_animation(self, chat_id, animation, caption=None):
         return self.call("sendAnimation", chat_id=chat_id,
-                         animation=animation, caption=caption,
+                         animation=animation,
+                         caption=bidi_normalize(caption) if caption else caption,
                          parse_mode="HTML")
 
     def get_file(self, file_id):
@@ -589,6 +682,7 @@ class Telegram:
 
     def _send_file_bytes(self, method, field, chat_id, filename, data,
                          caption=None, reply_markup=None):
+        caption = bidi_normalize(caption) if caption else caption
         boundary = "----gn" + secrets.token_hex(8)
         parts = [f"--{boundary}\r\nContent-Disposition: form-data; "
                  f'name="chat_id"\r\n\r\n{chat_id}\r\n']
@@ -628,7 +722,7 @@ class Telegram:
         try:
             return self.call("editMessageCaption", chat_id=chat_id,
                              message_id=message_id,
-                             caption=str(caption)[:1024],
+                             caption=bidi_normalize(caption)[:1024],
                              parse_mode="HTML",
                              reply_markup=reply_markup)
         except Exception as e:
@@ -1920,7 +2014,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -8088,6 +8182,7 @@ class ShopBot:
         sections = {
             "sales": ("🛒 فروش", [
                 [("📦 پلن‌ها", "adm_plans"), ("🖥 پنل‌ها", "adm_panels")],
+                [("➕ افزودن پنل", "adm_panel_add_choose")],
                 [("🎁 کد و نماینده", "adm_sec_codes"),
                  ("📦 انبار", "adm_stock")],
                 [("📊 آمار", "adm_stats"), ("📤 خروجی CSV", "adm_export")],
@@ -8110,7 +8205,8 @@ class ShopBot:
                 [("👑 ادمین‌ها", "adm_admins"),
                  ("📤 خروجی CSV", "adm_export")]]),
             "panels": ("🖥 پنل‌ها", [
-                [("🖥 پنل‌ها", "adm_panels"), ("➕ پنل جدید", "adm_panel_add")],
+                [("🖥 پنل‌ها", "adm_panels"),
+                 ("➕ افزودن پنل", "adm_panel_add_choose")],
                 [("📦 انبار", "adm_stock"), ("🩺 سلامت سیستم", "adm_health")]]),
             "plans": ("📦 پلن‌ها", [
                 [("📦 پلن‌ها", "adm_plans"), ("➕ پلن جدید", "adm_plan_add")],
@@ -8136,13 +8232,13 @@ class ShopBot:
                 [("🏷 هویت", "adm_settings_group:identity"),
                  ("📝 متن‌ها", "adm_settings_group:texts")]]),
             "system": ("🔧 سیستم", [
+                [("➕ افزودن پنل", "adm_panel_add_choose")],
                 [("🗄 بکاپ", "adm_backup"), ("♻️ بازیابی بکاپ", "adm_restore")],
                 [("🩺 سلامت سیستم", "adm_health"),
                  ("🆕 نسخه جدید", "adm_update_check")],
                 [("👑 ادمین‌ها", "adm_admins"),
-                 ("📜 لاگ حسابرسی", "adm_audit")],
-                [("🔑 تعویض توکن", "adm_token_rotate"),
-                 ("⚙️ تنظیمات سیستم", "adm_settings_group:system")]]),
+                 ("🔑 تعویض توکن", "adm_token_rotate")],
+                [("⚙️ تنظیمات سیستم", "adm_settings_group:system")]]),
         }
         if name == "setup":
             return self.admin_setup(chat_id)
@@ -8192,28 +8288,30 @@ class ShopBot:
             f"👥 کاربران: {self.num(d['users'])} "
             f"(امروز +{self.num(d['users_today'])})\n"
             f"📦 سرویس فعال: {self.num(d['services_active'])} از "
-            f"{self.num(d['services'])} "
-            f"(حجمی {self.num(d.get('services_metered', 0))} | "
-            f"نامحدود {self.num(d.get('services_unlimited', 0))} | "
-            f"پروکسی {self.num(d.get('services_proxy', 0))} | "
-            f"DNS {self.num(d.get('services_dns', 0))})\n"
-            f"🧾 سفارش امروز: {self.num(d['orders_today'])} | کل: "
-            f"{self.num(d['orders'])}\n"
+            f"{self.num(d['services'])}\n"
+            f"📦 حجمی: {self.num(d.get('services_metered', 0))}\n"
+            f"♾️ نامحدود: {self.num(d.get('services_unlimited', 0))}\n"
+            f"✈️ پروکسی: {self.num(d.get('services_proxy', 0))}\n"
+            f"🌐 DNS: {self.num(d.get('services_dns', 0))}\n"
+            f"🧾 سفارش امروز: {self.num(d['orders_today'])}\n"
+            f"🧾 سفارش کل: {self.num(d['orders'])}\n"
             f"💰 درآمد امروز: {self.money(d['revenue_today'])}\n"
             f"💰 درآمد ۳۰ روز اخیر: {self.money(d['revenue_month'])}\n"
             f"💰 درآمد کل: {self.money(d['revenue'])}\n"
-            f"🤝 نماینده‌ها: {self.num(d['agents'])} | "
-            f"🧾 رسید در انتظار: {self.num(d['pending'])} | "
+            f"🤝 نماینده‌ها: {self.num(d['agents'])}\n"
+            f"🧾 رسید در انتظار: {self.num(d['pending'])}\n"
             f"🎫 تیکت باز: {self.num(d['tickets_open'])}\n"
             "━━━━━━━━━━━━━━\n📈 فروش ۷ روز اخیر:\n" + chart +
             "\n━━━━━━━━━━━━━━\n🏆 پلن‌های پرفروش:\n" + top_text)
         if self.builder_mode:
             text += (
                 "\n━━━━━━━━━━━━━━\n🤖 پلتفرم: "
-                f"{self.num(d['total'])} ربات (فعال {self.num(d['active'])}، "
-                f"خطا {self.num(d['error'])}) | مالکان {self.num(d['owners'])}\n"
-                f"💰 درآمد ربات‌ساز امروز: {self.money(d['builder_revenue_today'])}"
-                f" | کل: {self.money(d['builder_revenue'])}")
+                f"{self.num(d['total'])} ربات\n"
+                f"✅ فعال: {self.num(d['active'])}\n"
+                f"🚨 خطا: {self.num(d['error'])}\n"
+                f"👑 مالکان: {self.num(d['owners'])}\n"
+                f"💰 درآمد ربات‌ساز امروز: {self.money(d['builder_revenue_today'])}\n"
+                f"💰 درآمد کل ربات‌ساز: {self.money(d['builder_revenue'])}")
         self.tg.send_message(chat_id, text, kb([
             [("📤 خروجی CSV", "adm_export"), ("🧾 سفارش‌ها", "adm_orders")],
             [("🔙 آمار", "adm_sec_stats"), ("🏠 داشبورد", "admin")]]))
@@ -8292,7 +8390,7 @@ class ShopBot:
                     "✅" if p["last_health_ok"] else "🚨")
             when = (fa_num(jalali_date(p["last_health"]))
                     if p["last_health"] else "بررسی نشده")
-            lines.append(f"{icon} {esc(p['name'])} ({esc(p['type'])}) — {when}")
+            lines.append(f"{icon} {esc(panel_display_name(p['name'], p['type']))} — {when}")
         try:
             db_size = Path(self.db.path).stat().st_size // 1024
         except Exception:
@@ -8300,7 +8398,8 @@ class ShopBot:
         d = self.dashboard_stats()
         text = (
             "🛠 مدیریت ← 🔧 سیستم ← 🩺 <b>سلامت سیستم</b>\n"
-            f"نسخه مشتی‌بات: {fa_num(VERSION)} | دیتابیس: {self.num(db_size)} KB\n"
+            f"نسخه مشتی‌بات: {fa_num(VERSION)}\n"
+            f"دیتابیس: {self.num(db_size)} KB\n"
             f"حالت تعمیر: {'🚧 روشن' if d['maintenance'] else 'خاموش ✅'}\n"
             f"بکاپ خودکار: هر {self.num(self.db.setting('backup_interval_hours', '24'))} ساعت\n"
             "━━━━━━━━━━━━━━\n🖥 پنل‌ها:\n"
@@ -8399,9 +8498,11 @@ class ShopBot:
         self.tg.send_message(
             chat_id,
             f"🛠 مدیریت ← 🧾 سفارش #{self.num(order_id)}\n"
-            f"نوع: {esc(o['kind'])} | مبلغ: {self.money(o['amount'])} | "
+            f"نوع: {esc(o['kind'])}\n"
+            f"مبلغ: {self.money(o['amount'])}\n"
             f"وضعیت: {esc(o['status'])}\n"
-            f"کاربر: {o['tg_id']} | پرداخت: {esc(o['paid_via'] or '—')} | "
+            f"کاربر: {o['tg_id']}\n"
+            f"پرداخت: {esc(o['paid_via'] or '—')}\n"
             f"تاریخ: {fa_num(jalali_date(o['created_at']))}"
             + (f"\nخطا: {esc(o['last_error'])}" if o["last_error"] else ""),
             kb(rows))
@@ -8436,8 +8537,9 @@ class ShopBot:
         self.tg.send_message(
             chat_id,
             f"🛠 مدیریت ← 🎁 کد <code>{esc(c['code'])}</code>\n"
-            f"نوع: {esc(c['kind'])} | مقدار: {self.num(c['percent'] or c['amount'])}\n"
-            f"استفاده: {self.num(c['used_count'])} از {self.num(c['max_uses'])} | "
+            f"نوع: {esc(c['kind'])}\n"
+            f"مقدار: {self.num(c['percent'] or c['amount'])}\n"
+            f"استفاده: {self.num(c['used_count'])} از {self.num(c['max_uses'])}\n"
             f"وضعیت: {'فعال ✅' if c['active'] else 'غیرفعال ⛔'}",
             kb([[("⛔ غیرفعال" if c["active"] else "✅ فعال",
                    f"adm_code_toggle:{c['code']}"),
@@ -8477,16 +8579,13 @@ class ShopBot:
                 state = "✅ سالم"
             else:
                 state = "🚨 خراب (فروش متوقف)"
-            line = (f"🖥 {esc(panel['name'])} "
-                    f"({esc(panel_drivers.panel_type_label(panel['type']))})"
+            line = (f"🖥 {esc(panel_display_name(panel['name'], panel['type']))}"
                     f": {state}")
             credit = _row_get(panel, "last_credit_gb")
             if credit is not None and (
                     (panel["type"] or "").lower() == "redox" or
                     self._cpw_is_custom_panel(panel)):
-                label = "اعتبار ردوکس" if \
-                    (panel["type"] or "").lower() == "redox" else "اعتبار"
-                line += f" | {label}: {float(credit):g} گیگ"
+                line += f" — اعتبار: {fa_num(f'{float(credit):g}')} گیگ"
             lines.append(line)
         return lines
 
@@ -8501,40 +8600,50 @@ class ShopBot:
             alerts.append("🚧 حالت تعمیر روشن است؛ کاربران فعلاً نمی‌توانند "
                           + ("ربات بسازند." if self.builder_mode
                              else "خرید کنند."))
-        if d["panels_down"] and not self.builder_mode:
-            alerts.append(f"🚨 {self.num(d['panels_down'])} پنل فروش پاسخ نمی‌دهد.")
+        # Only ENABLED panels alert; a disabled/removed panel is quiet.
+        down_panels = [] if self.builder_mode else self.db.all(
+            "SELECT * FROM panels WHERE active=1 AND last_health_ok=0 "
+            "ORDER BY id")
+        for panel in down_panels:
+            alerts.append(
+                f"🚨 پنل «{esc(panel_display_name(panel['name'], panel['type']))}»"
+                " پاسخ نمی‌دهد؛ فروش پلن‌هایش متوقف است.")
         if self.builder_mode and d.get("error"):
             alerts.append(f"🚨 {self.num(d['error'])} ربات ساخته‌شده در وضعیت خطاست.")
         if d["pending"]:
             alerts.append(f"🧾 {self.num(d['pending'])} رسید منتظر بررسی شماست.")
         if d["tickets_open"]:
             alerts.append(f"🎫 {self.num(d['tickets_open'])} تیکت باز دارید.")
-        lines = [f"🛠 <b>داشبورد مدیریت</b> | {esc(self.brand())} | "
-                 f"{fa_num(jalali_date())}", "━━━━━━━━━━━━━━"]
+        lines = [f"🛠 <b>داشبورد مدیریت</b> — {esc(self.brand())}",
+                 f"📅 {fa_num(jalali_date())}",
+                 "━━━━━━━━━━━━━━"]
         if self.builder_mode:
             lines += [
-                f"🤖 ربات‌ها: {self.num(d['total'])} (فعال {self.num(d['active'])}"
-                f" | متوقف {self.num(d['paused'])} | خطا {self.num(d['error'])}"
-                f" | منقضی {self.num(d['expired'])})",
-                f"🆕 ربات جدید امروز: {self.num(d['tenants_today'])} | "
-                f"مالکان: {self.num(d['owners'])} | کاربران پلتفرم: "
-                f"{self.num(d['users'])} (+{self.num(d['users_today'])} امروز)",
-                f"💰 درآمد ربات‌ساز امروز: {self.money(d['builder_revenue_today'])}"
-                f" | کل: {self.money(d['builder_revenue'])}",
+                f"🤖 ربات‌ها: {self.num(d['total'])}",
+                f"✅ فعال: {self.num(d['active'])}",
+                f"⏸ متوقف: {self.num(d['paused'])}",
+                f"🚨 خطا: {self.num(d['error'])}",
+                f"⌛ منقضی: {self.num(d['expired'])}",
+                f"🆕 ربات جدید امروز: {self.num(d['tenants_today'])}",
+                f"👑 مالکان: {self.num(d['owners'])}",
+                f"👥 کاربران پلتفرم: {self.num(d['users'])}"
+                f" (+{self.num(d['users_today'])} امروز)",
+                f"💰 درآمد ربات‌ساز امروز: {self.money(d['builder_revenue_today'])}",
+                f"💰 درآمد کل ربات‌ساز: {self.money(d['builder_revenue'])}",
             ]
         else:
             lines += [
-                f"👥 کاربران: {self.num(d['users'])} "
-                f"(+{self.num(d['users_today'])} امروز) | "
+                f"👥 کاربران: {self.num(d['users'])}"
+                f" (+{self.num(d['users_today'])} امروز)",
                 f"📦 سرویس فعال: {self.num(d['services_active'])}",
-                f"🧾 سفارش امروز: {self.num(d['orders_today'])} | "
+                f"🧾 سفارش امروز: {self.num(d['orders_today'])}",
                 f"💰 فروش امروز: {self.money(d['revenue_today'])}",
-                f"💰 فروش ۳۰ روز اخیر: {self.money(d['revenue_month'])} | "
-                f"کل: {self.money(d['revenue'])}",
+                f"💰 فروش ۳۰ روز اخیر: {self.money(d['revenue_month'])}",
+                f"💰 فروش کل: {self.money(d['revenue'])}",
             ]
-        lines.append(f"🧾 رسید در انتظار: {self.num(d['pending'])} | "
-                     f"🎫 تیکت باز: {self.num(d['tickets_open'])}")
-        lines.append(f"🚀 راه‌اندازی: {self.num(done)}/{self.num(total)}"
+        lines.append(f"🧾 رسید در انتظار: {self.num(d['pending'])}")
+        lines.append(f"🎫 تیکت باز: {self.num(d['tickets_open'])}")
+        lines.append(f"🚀 راه‌اندازی: {self.num(done)} از {self.num(total)}"
                      + (" 🎉 کامل است." if done == total else
                         " — از بخش «راه‌اندازی» کاملش کنید."))
         if not self.builder_mode:
@@ -8555,6 +8664,17 @@ class ShopBot:
                 if count:
                     btn["text"] = f"{btn['text']} ({self.num(count)})"
                     btn["style"] = "danger"
+        if not self.builder_mode:
+            inline["inline_keyboard"].insert(0, [
+                {"text": "➕ افزودن پنل",
+                 "callback_data": "adm_panel_add_choose",
+                 "style": "primary"}])
+        for panel in down_panels[:3]:
+            inline["inline_keyboard"].insert(0, [
+                {"text": f"⛔ غیرفعال‌کردن «{panel['name']}»",
+                 "callback_data": f"adm_panel_toggle:{panel['id']}"},
+                {"text": "🔁 اتصال مجدد",
+                 "callback_data": f"adm_panel_reconnect:{panel['id']}"}])
         style = self.menu_style()
         if style == "reply":
             self.tg.send_message(chat_id, text,
@@ -8758,17 +8878,16 @@ class ShopBot:
             health = ("❔" if panel["last_health_ok"] is None
                       else "✅" if panel["last_health_ok"] else "🚨")
             rows.append([(f"{health} {'✅' if panel['active'] else '⛔'} "
-                          f"{panel['name']} "
-                          f"({panel_drivers.panel_type_label(panel['type'])})",
+                          f"{panel_display_name(panel['name'], panel['type'])}",
                           f"adm_panel:{panel['id']}")])
         if not panels:
-            rows.append([("➕ پنل جدید", "adm_panel_add")])
+            rows.append([("➕ افزودن پنل", "adm_panel_add_choose")])
         pager = pager_row("adm_panels", page, pages)
         if pager:
             rows.append(pager)
-        rows.append([("➕ پنل جدید", "adm_panel_add"),
+        rows.append([("➕ افزودن پنل", "adm_panel_add_choose"),
                      ("🩺 سلامت پنل‌ها", "adm_health")])
-        rows.append([("➕ پنل سفارشی (API دلخواه)", "adm_cpw:start"),
+        rows.append([("🧩 پنل سفارشی (API دلخواه)", "adm_cpw:start"),
                      ("📥 وارد کردن دستور JSON", "adm_cpw:import")])
         rows.append([("🔙 پنل‌ها", "adm_sec_panels"), ("🏠 داشبورد", "admin")])
         self.tg.send_message(
@@ -8824,12 +8943,45 @@ class ShopBot:
     def _panel_add_steps(self, fields=None):
         # Redox needs only a name + API key; its API base URL is the
         # known default, so don't march the admin through 15 fields.
-        if ((fields or {}).get("type") or "").lower() == "redox":
-            return ["name", "type", "token"]
-        steps = [f for f, _, _ in self.PANEL_FIELDS
-                 if f not in ("options", "cred_ref", "usd_coefficient")]
-        steps.insert(steps.index("recipe"), "allow_lan")
+        fields = fields or {}
+        if (fields.get("type") or "").lower() == "redox":
+            steps = ["name", "type", "token"]
+        else:
+            steps = [f for f, _, _ in self.PANEL_FIELDS
+                     if f not in ("options", "cred_ref",
+                                  "usd_coefficient")]
+            steps.insert(steps.index("recipe"), "allow_lan")
+        if fields.get("type_preset"):
+            # Type already chosen by tapping a button — don't ask again.
+            steps = [f for f in steps if f != "type"]
         return steps
+
+    # Built-in panel types offered as one-tap buttons (v3.5.1).
+    PANEL_ADD_TYPES = ("redox", "pasarguard", "marzban", "marzneshin",
+                       "3x-ui", "hiddify", "remnawave", "manual")
+
+    def admin_panel_add_choose(self, chat_id):
+        """«➕ افزودن پنل»: pick a built-in type or any custom API."""
+        rows, row = [], []
+        for ptype in self.PANEL_ADD_TYPES:
+            row.append((panel_drivers.panel_type_label(ptype),
+                        f"adm_panel_add_type:{ptype}"))
+            if len(row) == 2:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        rows.append([("🧩 پنل سفارشی (API دلخواه)", "adm_cpw:start")])
+        rows.append([("📥 وارد کردن دستور JSON", "adm_cpw:import")])
+        rows.append([("🔙 پنل‌ها", "adm_panels"),
+                     ("🏠 داشبورد", "admin")])
+        self.tg.send_message(
+            chat_id,
+            "➕ <b>افزودن پنل</b>\n"
+            "نوع پنل را انتخاب کنید؛ قدم‌به‌قدم راهنمایی‌تان می‌کنم و "
+            "آخرش اتصال را تست می‌گیرم.\n"
+            "اگر پنل‌تان در فهرست نیست، «پنل سفارشی (API دلخواه)» را "
+            "بزنید تا هر APIای را از همین‌جا اضافه کنید.",
+            kb(rows))
 
     def _panel_add_prompt(self, fields, nxt):
         if nxt == "type":
@@ -8869,12 +9021,10 @@ class ShopBot:
         stock = self.db.one(
             "SELECT COUNT(*) c FROM stock WHERE panel_id=? AND status='available'",
             (panel_id,))["c"]
-        lines = [f"🖥 <b>{esc(p['name'])}</b> "
-                 f"({esc(panel_drivers.panel_type_label(p['type']))} · "
-                 f"{esc(p['type'])})",
-                 f"وضعیت: {'فعال ✅' if p['active'] else 'غیرفعال ⛔'} | "
-                 f"شبکه محلی (LAN): {'مجاز' if p['allow_lan'] else 'غیرمجاز'} | "
-                 f"موجودی انبار: {stock}",
+        lines = [f"🖥 <b>{esc(panel_display_name(p['name'], p['type']))}</b>",
+                 f"وضعیت: {'فعال ✅' if p['active'] else 'غیرفعال ⛔'}",
+                 f"شبکه محلی (LAN): {'مجاز' if p['allow_lan'] else 'غیرمجاز'}",
+                 f"موجودی انبار: {fa_num(stock)}",
                  "سلامت اتصال: " + (
                      "❔ هنوز تست نشده" if p["last_health_ok"] is None
                      else "✅ برقرار" if p["last_health_ok"]
@@ -9806,7 +9956,7 @@ class ShopBot:
         if draft is None:
             self.tg.send_message(
                 chat_id, "این ویزارد منقضی شده است؛ دوباره شروع کنید.",
-                kb([[("➕ پنل سفارشی (API دلخواه)", "adm_cpw:start")],
+                kb([[("🧩 پنل سفارشی (API دلخواه)", "adm_cpw:start")],
                     [("🖥 پنل‌ها", "adm_panels")]]))
             return
         recipe = self._cpw_recipe(draft)
@@ -12171,13 +12321,37 @@ class ShopBot:
             return
         if action == "adm_panel_redox":
             return self.admin_panel_redox(chat_id, int(parts[1]))
-        if action == "adm_panel_add":
-            self.db.set_state(tg_id, "adm_panel_add_step",
-                              {"step": "name", "fields": {}})
+        if action in ("adm_panel_add", "adm_panel_add_choose"):
+            return self.admin_panel_add_choose(chat_id)
+        if action == "adm_panel_add_type":
+            ptype = self.normalize_panel_type(parts[1]) \
+                if len(parts) > 1 else None
+            if not ptype:
+                return self.admin_panel_add_choose(chat_id)
+            if ptype == "custom" or ptype in \
+                    panel_drivers.RECIPE_PANEL_TYPES:
+                draft = self._cpw_new_draft("name")
+                preset_key = ptype if ptype in \
+                    panel_drivers.CUSTOM_PRESETS else "generic-rest"
+                draft["preset"] = preset_key
+                draft["recipe"] = panel_drivers.preset_recipe(preset_key)
+                return self._cpw_start(
+                    chat_id, tg_id, draft,
+                    "🧩 ویزارد API پنل سفارشی را قدم‌به‌قدم کامل می‌کنیم.")
+            fields = {"type": ptype, "type_preset": "1"}
+            self.db.set_state(
+                tg_id, "adm_panel_add_step",
+                {"step": "name",
+                 "fields_enc": self._wizard_enc(fields)})
+            label = panel_drivers.panel_type_label(ptype)
+            hint = ("\nبعدش فقط کلید API را می‌پرسم."
+                    if ptype == "redox" else
+                    "\nقدم‌به‌قدم مشخصات اتصال را می‌پرسم "
+                    "(برای رد کردن هر فیلد: -).")
             self.tg.send_message(
                 chat_id,
-                "➕ پنل جدید — قدم‌به‌قدم همه فیلدها را می‌پرسم "
-                "(برای رد کردن هر فیلد: -).\nنام پنل را بفرستید:")
+                f"➕ افزودن پنل {esc(label)}\nنام پنل را بفرستید:{hint}",
+                kb([[("❌ لغو", "adm_panels")]]))
             return
         if action == "adm_panel_field":
             panel_id, field_name = int(parts[1]), parts[2]

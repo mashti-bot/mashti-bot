@@ -401,7 +401,7 @@ class TestMoneySafety(unittest.TestCase):
                    " VALUES('OFF20','discount',20,1,?)", (botmod.now_ts(),))
         bot.db.set_state(USER, "awaiting_code", {"discount_code": "OFF20"})
         bot.show_plan_detail(USER, bot.db.ensure_user(USER), plan_id)
-        self.assertIn("79,200", tg.messages[-1][1])
+        self.assertIn("۷۹,۲۰۰", tg.messages[-1][1])
         state = bot.db.state_data(bot.db.ensure_user(USER))
         self.assertEqual(state["price"], 79200)
 
@@ -482,8 +482,8 @@ class TestShopRobustness(unittest.TestCase):
     def test_panel_wizard_secrets_encrypted(self):
         bot, tg = make()
         bot.db.ensure_user(ADMIN)
-        bot.handle_callback(cb(ADMIN, "adm_panel_add"))
-        for value in ("پنل من", "pasarguard", "https://p.example.com",
+        bot.handle_callback(cb(ADMIN, "adm_panel_add_type:pasarguard"))
+        for value in ("پنل من", "https://p.example.com",
                       "admin", "s3cret-pass"):
             bot.handle_message(msg(ADMIN, value))
         user = bot.db.one("SELECT * FROM users WHERE tg_id=?", (ADMIN,))

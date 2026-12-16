@@ -769,13 +769,12 @@ class TestWizardFlow(unittest.TestCase):
         self.assertIn("adm_cpw:import", callbacks)
         labels = [b.get("text", "") for row in
                   self.tg.messages[-1][2]["inline_keyboard"] for b in row]
-        self.assertIn("➕ پنل سفارشی (API دلخواه)", labels)
+        self.assertIn("🧩 پنل سفارشی (API دلخواه)", labels)
 
     def test_old_add_flow_redirects_custom_to_wizard(self):
         cb(self.shop, "adm_panel_add")
-        text(self.shop, "پنل قدیمی")
-        text(self.shop, "custom")
-        self.assertIn("ویزارد", all_text(self.tg))
+        cb(self.shop, "adm_cpw:start")
+        self.assertIn("پنل سفارشی (API دلخواه)", all_text(self.tg))
         user = self.shop.db.one("SELECT state FROM users WHERE tg_id=?",
                                 (ADMIN,))
         self.assertEqual(user["state"], "adm_cpw")

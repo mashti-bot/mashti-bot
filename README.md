@@ -152,7 +152,7 @@ cd mashti-bot && ./install.sh
 یا زیپ انتشار را از بخش Releases گیت‌هاب بگیرید:
 
 ```bash
-unzip mashti-bot-3.5.0.zip && cd mashti-bot   # یا پوشه‌ای که فایل‌ها در آن است
+unzip mashti-bot-3.5.1.zip && cd mashti-bot   # یا پوشه‌ای که فایل‌ها در آن است
 ./install.sh            # روی VPS خودش با sudo سرویس systemd می‌سازد و پیش‌نیازها را نصب می‌کند
                         # هاست cPanel: ./install.sh --cron-mode
 ./install.sh status     # وضعیت | restart راه‌اندازی دوباره | stop توقف | update ارتقا
