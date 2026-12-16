@@ -412,7 +412,7 @@ class TestMigrationAndStandalone(BuilderBase):
                                       paid_via="card")
         botmod.migrate(self.db)
         botmod.migrate(self.db)  # idempotent
-        self.assertEqual(self.db.meta_get("schema_version"), "9")
+        self.assertEqual(self.db.meta_get("schema_version"), "12")
         self.assertEqual(self.db.setting("brand_name"), "فروشگاه نمونه")
         self.assertIsNotNone(self.db.one(
             "SELECT * FROM orders WHERE id=?", (order["id"],)))

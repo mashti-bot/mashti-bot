@@ -19,6 +19,9 @@ class TestSettingsRegistry(unittest.TestCase):
         for key in botmod.DEFAULT_SETTINGS:
             if key == "bot_token_override":
                 continue  # owner-only rotation flow, not a plain setting
+            if key in ("log_group_id", "log_group_title"):
+                continue  # dedicated log-group flow (/setlog / manual
+                # id + test send), never the generic settings editor
             self.assertIn(key, botmod.SETTING_DEFS, key)
 
     def test_validation(self):

@@ -336,7 +336,7 @@ class TestMigrationFromV110(unittest.TestCase):
 
             db = botmod.DB(path)
             botmod.migrate(db)
-            self.assertEqual(db.meta_get("schema_version"), "9")
+            self.assertEqual(db.meta_get("schema_version"), "12")
             self.assertEqual(db.setting("welcome_text"), "سلام")
             self.assertEqual(db.setting("brand_name"), "برند من")
             self.assertEqual(db.setting("menu_show_wallet"), "0")
@@ -346,7 +346,7 @@ class TestMigrationFromV110(unittest.TestCase):
                              ["wallet"], 5000)
             # idempotent
             botmod.migrate(db)
-            self.assertEqual(db.meta_get("schema_version"), "9")
+            self.assertEqual(db.meta_get("schema_version"), "12")
 
     def test_corrupt_layout_falls_back_to_default(self):
         shop, tg, _panel = make_bot()

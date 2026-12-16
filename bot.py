@@ -267,6 +267,45 @@ def discounted(price: int, percent: int) -> int:
     return int(round(price * (100 - percent) / 100))
 
 
+def parse_gb_input(text):
+    """Customer GB input -> float or None. Persian/Arabic digits,
+    decimal comma / Persian decimal separator and a trailing
+    گیگ/GB are all accepted («۲٫۵», «2,5», «10 گیگ»)."""
+    cleaned = normalize_digits(text).strip().lower()
+    cleaned = cleaned.replace("٫", ".").replace(",", ".")
+    cleaned = re.sub(r"(گیگ|gb|g)\s*$", "", cleaned).strip()
+    if not re.fullmatch(r"\d+(\.\d+)?", cleaned):
+        return None
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def round_up_price(price, step):
+    """Round a Toman price UP to the nearest step (0/1 = no rounding)."""
+    price = int(round(price))
+    step = int(step or 0)
+    if step <= 1 or price <= 0:
+        return price
+    return int(math.ceil(price / step) * step)
+
+
+def usage_bar(used_bytes, limit_bytes, width=10):
+    """▓░ usage bar + percent; '' when the limit is unknown."""
+    try:
+        used, limit = float(used_bytes or 0), float(limit_bytes or 0)
+    except (TypeError, ValueError):
+        return ""
+    if limit <= 0:
+        return ""
+    ratio = max(0.0, min(1.0, used / limit))
+    filled = int(round(ratio * width))
+    return "▓" * filled + "░" * (width - filled) + \
+        f" {int(round(ratio * 100))}٪"
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -584,6 +623,22 @@ class Telegram:
         return self._send_file_bytes("sendPhoto", "photo", chat_id,
                                      filename, data, caption, reply_markup)
 
+    def edit_caption(self, chat_id, message_id, caption,
+                     reply_markup=None):
+        try:
+            return self.call("editMessageCaption", chat_id=chat_id,
+                             message_id=message_id,
+                             caption=str(caption)[:1024],
+                             parse_mode="HTML",
+                             reply_markup=reply_markup)
+        except Exception as e:
+            if "not modified" in str(e):
+                return {"message_id": message_id}
+            raise
+
+    def get_chat(self, chat_id):
+        return self.call("getChat", chat_id=chat_id)
+
     def get_chat_member(self, chat_id, user_id):
         return self.call("getChatMember", chat_id=chat_id, user_id=user_id)
 
@@ -606,6 +661,8 @@ class Telegram:
                 {"command": "wallet", "description": "کیف پول"},
                 {"command": "support", "description": "پشتیبانی"},
                 {"command": "admin", "description": "پنل مدیریت (ادمین)"},
+                {"command": "setlog",
+                 "description": "تنظیم گروه لاگ (داخل گروه، ادمین)"},
             ]
         else:
             commands = [
@@ -615,6 +672,8 @@ class Telegram:
                 {"command": "wallet", "description": "کیف پول"},
                 {"command": "support", "description": "پشتیبانی"},
                 {"command": "admin", "description": "پنل مدیریت (ادمین)"},
+                {"command": "setlog",
+                 "description": "تنظیم گروه لاگ (داخل گروه، ادمین)"},
             ]
         self.call("setMyCommands", commands=commands)
 
@@ -702,7 +761,7 @@ BUILTIN_MAIN_BUTTONS = [
     ("code", "🎁 کد تخفیف", "menu_show_code"),
     ("test", "🧪 اکانت تست", "menu_show_test"),
     ("referral", "👥 دعوت دوستان", "menu_show_referral"),
-    ("custom_plan", "🧩 پلن دلخواه", "menu_show_custom_plan"),
+    ("custom_plan", "🎛 حجم دلخواه", "menu_show_custom_plan"),
     ("wheel", "🎡 گردونه", "menu_show_wheel"),
     ("faq", "❓ راهنما", "menu_show_faq"),
     ("support", "🆘 پشتیبانی", "menu_show_support"),
@@ -742,6 +801,7 @@ OLD_SECTION_LABELS = {
     "adm_sec_plans": "📦 پلن‌ها و انبار",
     "adm_sec_codes": "🎁 کدها و نماینده‌ها",
     "adm_sec_appearance": "🎨 ظاهر و منو",
+    "custom_plan": "🎛 حجم دلخواه",
 }
 # Old admin section buttons folded into the new grouped dashboard.
 OLD_ADMIN_SECTION_MAP = {
@@ -1208,6 +1268,8 @@ DEFAULT_SETTINGS = {
     "wireguard_ext": "conf", "wireguard_caption": "📁 فایل وایرگارد",
     "extra_price_per_device": "20000", "extra_devices_enabled": "1",
     "revoke_link_enabled": "1",
+    "customer_reset_enabled": "1",
+    "customer_pause_enabled": "1",
     "receipt_duplicate_check": "1", "receipt_duplicate_block": "0",
     "stock_emergency_enabled": "1", "stock_national_enabled": "1",
     "public_base_url": "", "miniapp_url": "", "web_admin_url": "",
@@ -1236,6 +1298,62 @@ DEFAULT_SETTINGS = {
     "builder_guide_text": "📘 ساخت ربات در ۶ قدم:\n\n۱) به @BotFather بروید و /newbot را بفرستید.\n۲) یک نام برای فروشگاهتان انتخاب کنید.\n۳) یک یوزرنیم انگلیسی که به bot ختم شود بدهید.\n۴) توکنی (API) که BotFather می‌دهد را کپی کنید.\n۵) اینجا «🤖 ساخت ربات من» را بزنید و توکن را بفرستید.\n۶) نام فروشگاه را انتخاب کنید؛ رباتتان آماده است. 🎉\n\n🔒 توکن مثل رمز ربات شماست؛ به هیچ‌کس ندهید. پیام حاوی توکن اینجا بلافاصله حذف می‌شود.",
 }
 
+# v3.5.0 custom volume (حجم دلخواه), per product type. Metered keeps
+# the legacy custom_plan_* pricing as fallback (price 0 = legacy);
+# proxy/DNS start OFF and unpriced so nothing sells before the admin
+# sets a per-GB price and a Redox panel. panel_id 0 = automatic
+# (metered: panel 1 / first healthy; proxy/DNS: first healthy Redox).
+CUSTOM_KINDS = ("metered", "proxy", "dns")
+CUSTOM_KIND_FA = {"metered": "حجمی", "proxy": "پروکسی", "dns": "DNS"}
+DEFAULT_SETTINGS["custom_rounding_toman"] = "1000"
+for _kind in CUSTOM_KINDS:
+    DEFAULT_SETTINGS[f"custom_{_kind}_enabled"] = \
+        "1" if _kind == "metered" else "0"
+    DEFAULT_SETTINGS[f"custom_{_kind}_price_per_gb"] = "0"
+    DEFAULT_SETTINGS[f"custom_{_kind}_price_per_day"] = "0"
+    DEFAULT_SETTINGS[f"custom_{_kind}_min_gb"] = "1"
+    DEFAULT_SETTINGS[f"custom_{_kind}_max_gb"] = "1000"
+    DEFAULT_SETTINGS[f"custom_{_kind}_days_options"] = "7,30,90"
+    DEFAULT_SETTINGS[f"custom_{_kind}_min_days"] = "1"
+    DEFAULT_SETTINGS[f"custom_{_kind}_max_days"] = "365"
+    DEFAULT_SETTINGS[f"custom_{_kind}_panel_id"] = "0"
+del _kind
+
+# v3.5.0 phase 3: Faoxima-style private admin log group. The group id
+# and every toggle live in THIS shop's settings table, so the main
+# bot and each builder tenant (own DB + own token + owner as admin)
+# get their own independent log group with no extra plumbing.
+# log_group_id/log_group_title are managed only from the dedicated
+# «گروه لاگ» screen (setlog command / manual id + test send), never
+# from the generic settings editor, so an untested id cannot be
+# saved by accident. Absent keys (old DB before the version bump
+# re-seeds defaults) must behave as the defaults below: every read
+# in the log-group code passes its default explicitly.
+LOG_CATEGORIES = [
+    ("backup", "🗄 بکاپ دیتابیس"),
+    ("receipts", "🧾 رسید پرداخت"),
+    ("new_user", "👤 کاربر جدید"),
+    ("orders", "🛒 سفارش و تحویل"),
+    ("wallet", "💳 کیف پول"),
+    ("tickets", "🎫 تیکت"),
+    ("panel", "🖥 سلامت پنل"),
+    ("low_credit", "💰 اعتبار ردوکس"),
+    ("expiry", "⏰ خلاصه انقضا"),
+]
+DEFAULT_SETTINGS.update({
+    "log_group_id": "",               # e.g. -1001234567890
+    "log_group_title": "",
+    "log_group_enabled": "1",         # master switch
+    # Where the scheduled/manual DB backup goes once a log group is
+    # set: dm (admins, legacy) | group | both. No group -> always DM.
+    "log_backup_destination": "both",
+    "log_low_credit_gb": "10",        # Redox credit alert threshold; 0=off
+    "log_expiry_summary_days": "3",   # daily expiry summary window
+})
+for _cat, _label in LOG_CATEGORIES:
+    DEFAULT_SETTINGS[f"log_notify_{_cat}"] = "1"
+del _cat, _label
+
 # --- Admin settings registry: every key, grouped, typed, validated ---
 SETTING_GROUPS = [
     ("identity", "🏷 هویت"),
@@ -1246,6 +1364,7 @@ SETTING_GROUPS = [
     ("channels", "📣 کانال‌ها"),
     ("menu", "🎨 منو"),
     ("media", "🖼 بنر و رسانه"),
+    ("notifications", "🔔 اعلان و لاگ"),
     ("system", "⚙️ سیستم"),
     ("builder", "🤖 ربات‌ساز"),
 ]
@@ -1258,7 +1377,7 @@ SETTING_DEFS = {
     "shop_about": ("درباره", "identity", "text"),
     "extra_price_per_gb": ("قیمت گیگ اضافه", "sales", "int"),
     "extra_price_per_day": ("قیمت روز اضافه", "sales", "int"),
-    "custom_plan_enabled": ("پلن دلخواه", "sales", "toggle"),
+    "custom_plan_enabled": ("🎛 حجم دلخواه (کلی)", "sales", "toggle"),
     "custom_price_per_gb": ("دلخواه: قیمت گیگ", "sales", "int"),
     "custom_price_per_day": ("دلخواه: قیمت روز", "sales", "int"),
     "custom_tier1_gb": ("دلخواه: آستانه ۱", "sales", "float"),
@@ -1311,7 +1430,7 @@ SETTING_DEFS = {
     "menu_show_code": ("دکمه: کد تخفیف", "menu", "toggle"),
     "menu_show_test": ("دکمه: اکانت تست", "menu", "toggle"),
     "menu_show_referral": ("دکمه: دعوت", "menu", "toggle"),
-    "menu_show_custom_plan": ("دکمه: پلن دلخواه", "menu", "toggle"),
+    "menu_show_custom_plan": ("دکمه: حجم دلخواه", "menu", "toggle"),
     "menu_show_faq": ("دکمه: راهنما", "menu", "toggle"),
     "menu_show_support": ("دکمه: پشتیبانی", "menu", "toggle"),
     "menu_show_wheel": ("دکمه: گردونه", "menu", "toggle"),
@@ -1333,6 +1452,8 @@ SETTING_DEFS = {
     "extra_devices_enabled": ("دستگاه اضافه", "sales", "toggle"),
     "extra_price_per_device": ("قیمت دستگاه اضافه", "sales", "int"),
     "revoke_link_enabled": ("تغییر لینک اشتراک", "sales", "toggle"),
+    "customer_reset_enabled": ("ریست مصرف مشتری", "sales", "toggle"),
+    "customer_pause_enabled": ("توقف سرویس مشتری", "sales", "toggle"),
     "agent_panel_enabled": ("نمایندگی در ربات", "sales", "toggle"),
     "stock_emergency_enabled": ("انبار اضطراری", "sales", "toggle"),
     "stock_national_enabled": ("انبار ملی", "sales", "toggle"),
@@ -1373,6 +1494,42 @@ SETTING_DEFS = {
     "builder_guide_text": ("متن راهنما", "builder", "text"),
     "admin_persian_digits": ("اعداد فارسی", "system", "toggle"),
 }
+SETTING_DEFS["custom_rounding_toman"] = (
+    "🎛 گردکردن قیمت", "sales", "choice:0,100,500,1000")
+for _kind in CUSTOM_KINDS:
+    _fa = CUSTOM_KIND_FA[_kind]
+    SETTING_DEFS[f"custom_{_kind}_enabled"] = (
+        f"🎛 {_fa}: فعال", "sales", "toggle")
+    SETTING_DEFS[f"custom_{_kind}_price_per_gb"] = (
+        f"🎛 {_fa}: قیمت گیگ", "sales", "int")
+    SETTING_DEFS[f"custom_{_kind}_price_per_day"] = (
+        f"🎛 {_fa}: قیمت روز", "sales", "int")
+    SETTING_DEFS[f"custom_{_kind}_min_gb"] = (
+        f"🎛 {_fa}: حداقل گیگ", "sales", "float")
+    SETTING_DEFS[f"custom_{_kind}_max_gb"] = (
+        f"🎛 {_fa}: حداکثر گیگ", "sales", "float")
+    SETTING_DEFS[f"custom_{_kind}_days_options"] = (
+        f"🎛 {_fa}: روز مجاز", "sales", "csv_ints_empty")
+    SETTING_DEFS[f"custom_{_kind}_min_days"] = (
+        f"🎛 {_fa}: حداقل روز", "sales", "int")
+    SETTING_DEFS[f"custom_{_kind}_max_days"] = (
+        f"🎛 {_fa}: حداکثر روز", "sales", "int")
+    SETTING_DEFS[f"custom_{_kind}_panel_id"] = (
+        f"🎛 {_fa}: شماره پنل", "sales", "int")
+del _kind, _fa
+SETTING_DEFS.update({
+    "log_group_enabled": ("گروه لاگ: فعال", "notifications", "toggle"),
+    "log_backup_destination": ("مقصد بکاپ", "notifications",
+                               "choice:dm,group,both"),
+    "log_low_credit_gb": ("هشدار اعتبار (گیگ)", "notifications",
+                          "float"),
+    "log_expiry_summary_days": ("خلاصه انقضا (روز)", "notifications",
+                                "int"),
+})
+for _cat, _label in LOG_CATEGORIES:
+    SETTING_DEFS[f"log_notify_{_cat}"] = (
+        f"لاگ: {_label}", "notifications", "toggle")
+del _cat, _label
 SECRET_SETTING_KEYS = {k for k, v in SETTING_DEFS.items() if v[2] == "secret"}
 SECRET_SETTING_KEYS.add("bot_token_override")
 
@@ -1420,10 +1577,18 @@ def validate_setting(key, raw):
         if text.lower() not in choices:
             return False, "", "یکی از این‌ها را بفرستید: " + "، ".join(choices)
         return True, text.lower(), ""
-    if kind == "csv_ints":
+    if kind in ("csv_ints", "csv_ints_empty"):
         parts = [p.strip() for p in text.replace("،", ",").split(",") if p.strip()]
+        if kind == "csv_ints_empty" and not parts:
+            # Empty = customer types any day count within min/max.
+            return True, "", ""
         if not parts or any(not p.isdigit() for p in parts):
-            return False, "", "عددها را با کاما جدا کنید. مثال: 50000,100000"
+            return False, "", "عددها را با کاما جدا کنید. مثال: 7,30,90"
+        if kind == "csv_ints_empty":
+            values = sorted({int(p) for p in parts})
+            if any(v <= 0 or v > 3650 for v in values):
+                return False, "", "روزها باید بین ۱ تا ۳۶۵۰ باشند."
+            return True, ",".join(str(v) for v in values), ""
         return True, ",".join(str(int(p)) for p in parts), ""
     if kind in ("int", "percent"):
         cleaned = text.replace(",", "").replace("٬", "")
@@ -1462,10 +1627,28 @@ OLD_SEED_PLANS = [
     ("حرفه‌ای", 50, 30, 379000), ("حجمی ۱۰۰ گیگ (نمونه)", 100, 30, 649000),
 ]
 
-PLAN_KINDS = ("metered", "unlimited", "proxy")
+PLAN_KINDS = ("metered", "unlimited", "proxy", "dns")
+# Plan-level Redox protocol for metered plans (dns is its own plan
+# kind below, provisioned with proto="dns" by the driver).
+PLAN_PROTOS = ("both", "xray", "wireguard", "openvpn")
+PLAN_PROTO_FA = {"both": "همه پروتکل‌ها", "xray": "ایکس‌ری (Xray)",
+                 "wireguard": "وایرگارد", "openvpn": "اوپن‌وی‌پی‌ان"}
+PLAN_PROTO_ALIASES = {
+    "both": "both", "all": "both", "همه": "both",
+    "xray": "xray", "ایکس‌ری": "xray", "ایکسری": "xray",
+    "wireguard": "wireguard", "wg": "wireguard",
+    "وایرگارد": "wireguard",
+    "openvpn": "openvpn", "ovpn": "openvpn",
+    "اوپن‌وی‌پی‌ان": "openvpn", "اوپنویپی‌ان": "openvpn"}
 PLAN_KIND_FA = {"metered": "حجمی", "unlimited": "نامحدود",
-                "proxy": "پروکسی تلگرام"}
-PLAN_KIND_ICON = {"metered": "📦", "unlimited": "♾️", "proxy": "✈️"}
+                "proxy": "پروکسی تلگرام", "dns": "DNS"}
+PLAN_KIND_ICON = {"metered": "📦", "unlimited": "♾️", "proxy": "✈️",
+                  "dns": "🌐"}
+PLAN_KIND_ALIASES = {
+    "metered": "metered", "حجمی": "metered",
+    "unlimited": "unlimited", "نامحدود": "unlimited",
+    "proxy": "proxy", "پروکسی": "proxy", "پروکسی تلگرام": "proxy",
+    "dns": "dns", "دی‌ان‌اس": "dns", "دی ان اس": "dns"}
 
 
 def _row_get(row, key, default=None):
@@ -1494,7 +1677,13 @@ def plan_spec_fa(plan):
         return f"♾️ نامحدود | {devices} دستگاه | {days} روز"
     if kind == "proxy":
         return f"✈️ پروکسی تلگرام | {_row_get(plan, 'gb') or 0:g} گیگ | {days} روز"
-    return f"📦 حجمی | {_row_get(plan, 'gb') or 0:g} گیگ | {days} روز"
+    if kind == "dns":
+        return f"🌐 DNS | {_row_get(plan, 'gb') or 0:g} گیگ | {days} روز"
+    spec = f"📦 حجمی | {_row_get(plan, 'gb') or 0:g} گیگ | {days} روز"
+    proto = str(_row_get(plan, "proto", "both") or "both").lower()
+    if proto in PLAN_PROTO_FA and proto != "both":
+        spec += f" | {PLAN_PROTO_FA[proto]}"
+    return spec
 
 
 SCHEMA = """
@@ -1585,7 +1774,7 @@ class DB:
             row = self.conn.execute(
                 "SELECT value FROM meta WHERE key='schema_version'"
             ).fetchone()
-            if not row or int(row[0] or 0) < 9:
+            if not row or int(row[0] or 0) < 10:
                 return False
             tables = {r[0] for r in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -1731,7 +1920,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.4.3"
+VERSION = "3.5.0"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -1742,7 +1931,7 @@ TEXTS = {
     "fa": {"buy": "🛒 خرید سرویس", "services": "📦 سرویس‌های من",
            "wallet": "💳 کیف پول", "support": "🎫 پشتیبانی",
            "code": "🎁 کد تخفیف", "test": "🧪 اکانت تست",
-           "referral": "👥 دعوت دوستان", "custom_plan": "🧩 پلن دلخواه",
+           "referral": "👥 دعوت دوستان", "custom_plan": "🎛 حجم دلخواه",
            "wheel": "🎡 گردونه", "faq": "❓ راهنما",
            "orders": "🧾 سفارش‌ها", "agent_panel": "🤝 نمایندگی",
            "admin": "🛠 مدیریت", "welcome": "به {brand} خوش آمدید 🌟",
@@ -1751,7 +1940,7 @@ TEXTS = {
     "en": {"buy": "🛒 Buy service", "services": "📦 My services",
            "wallet": "💳 Wallet", "support": "🎫 Support",
            "code": "🎁 Gift / discount code", "test": "🧪 Test account",
-           "referral": "👥 Invite friends", "custom_plan": "🧩 Custom plan",
+           "referral": "👥 Invite friends", "custom_plan": "🎛 Custom volume",
            "wheel": "🎡 Lucky wheel", "faq": "❓ Help",
            "orders": "🧾 Orders & invoices", "agent_panel": "🤝 Agent panel",
            "admin": "🛠 Admin panel", "welcome": "Welcome to {brand} 🌟",
@@ -1950,6 +2139,21 @@ MIGRATIONS.append((8, []))  # v3.0.0 quality overhaul (see migrate)
 # 'metered', so old DBs migrate in place with no data loss.
 MIGRATIONS.append((9, []))
 
+# v3.5.0: plan-level Redox protocol (both|xray|wireguard|openvpn).
+MIGRATIONS.append((10, []))
+
+# v3.5.0 phase 2: custom volume + DNS product kind. Settings-only
+# plus panels.last_credit_gb (last known Redox credit for the admin
+# dashboard; NULL = never read). plans/services/orders kind columns
+# already hold free text, so 'dns' needs no column change.
+MIGRATIONS.append((11, []))
+
+# v3.5.0 phase 3: private admin log group. Settings-only (log_*
+# keys via DEFAULT_SETTINGS) plus meta dedupe markers
+# (log_group_fail_notified, log_low_credit_alerted:<panel>,
+# log_expiry_summary_day); no table/column change.
+MIGRATIONS.append((12, []))
+
 COLUMN_ADDS = [
     ("users", "banned", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "note", "TEXT DEFAULT ''"),
@@ -1988,6 +2192,10 @@ COLUMN_ADDS = [
     ("orders", "product_kind", "TEXT NOT NULL DEFAULT 'metered'"),
     ("orders", "devices", "INTEGER"),
     ("tickets", "body", "TEXT DEFAULT ''"),
+    # v3.5.0 plan-level Redox protocol
+    ("plans", "proto", "TEXT NOT NULL DEFAULT 'both'"),
+    # v3.5.0 phase 2: last known Redox credit (dashboard, no live call)
+    ("panels", "last_credit_gb", "REAL"),
 ]
 
 
@@ -2114,19 +2322,22 @@ class ShopBot:
             return False
         if row["type"] == "manual":
             return True
-        # Cached health (5 min) so checkout does not hammer panels;
-        # unknown health does not block the first sale.
-        if row["last_health"] and now_ts() - row["last_health"] < 300:
-            return bool(row["last_health_ok"])
+        # Unknown health does not block the first sale, and a stale
+        # "ok" is trusted until the periodic check says otherwise.
+        # But a KNOWN-broken panel (last test failed) stays blocked
+        # until a test/reconnect succeeds — before v3.5 the 5-minute
+        # cache expiry silently re-opened sales on a dead panel.
+        if row["last_health_ok"] is not None and not row["last_health_ok"]:
+            return False
         return True
 
     # -- product kinds ------------------------------------------------------
     def validate_plan_kind_panel(self, kind, panel_id):
-        """Persian error or None: unlimited/proxy are Redox-only."""
+        """Persian error or None: unlimited/proxy/dns are Redox-only."""
         kind = str(kind or "metered").lower()
         if kind not in PLAN_KINDS:
-            return "نوع پلن معتبر نیست؛ یکی از این‌ها: metered (حجمی)، unlimited (نامحدود)، proxy (پروکسی تلگرام)."
-        if kind in ("unlimited", "proxy"):
+            return "نوع پلن معتبر نیست؛ یکی از این‌ها: metered (حجمی)، unlimited (نامحدود)، proxy (پروکسی تلگرام)، dns (DNS)."
+        if kind in ("unlimited", "proxy", "dns"):
             panel = self.panel_row(panel_id)
             if not panel or (panel["type"] or "").lower() != "redox":
                 return (f"پلن {PLAN_KIND_FA[kind]} فقط روی پنل ردوکس "
@@ -2135,7 +2346,7 @@ class ShopBot:
         return None
 
     def validate_plan_values(self, kind, gb, days, price, devices,
-                             panel_id, price_usd=None):
+                             panel_id, price_usd=None, proto=None):
         """Shared admin validation for all three product kinds.
         Returns Persian error or None."""
         kind = str(kind or "metered").lower()
@@ -2146,6 +2357,18 @@ class ShopBot:
             return "مدت پلن باید بین ۱ تا ۳۶۵۰ روز باشد."
         if int(price or 0) < 0:
             return "قیمت نمی‌تواند منفی باشد."
+        proto = str(proto or "both").lower()
+        if proto not in PLAN_PROTOS:
+            return ("پروتکل پلن یکی از این‌هاست: both (همه)، xray، "
+                    "wireguard، openvpn.")
+        if proto != "both":
+            if kind != "metered":
+                return "پروتکل فقط برای پلن حجمی قابل انتخاب است."
+            panel = self.panel_row(panel_id)
+            if not panel or (panel["type"] or "").lower() != "redox":
+                return ("انتخاب پروتکل (ایکس‌ری/وایرگارد/اوپن‌وی‌پی‌ان) "
+                        "فقط روی پنل ردوکس ممکن است؛ برای این پنل "
+                        "proto=both بگذارید.")
         if price_usd is not None and \
                 (not math.isfinite(price_usd) or price_usd < 0):
             return "قیمت دلاری معتبر نیست."
@@ -2204,6 +2427,177 @@ class ShopBot:
         price = int(round(gb * per_gb + days * per_day))
         return discounted(price, user["discount_percent"])
 
+    # -- custom volume (حجم دلخواه) --------------------------------------
+    def custom_config(self, kind):
+        """Normalized admin config for one custom-volume type."""
+        kind = str(kind or "").lower()
+        if kind not in CUSTOM_KINDS:
+            return None
+        s = self.db.setting
+        def _int(key, default=0):
+            try:
+                return int(float(s(key, str(default)) or default))
+            except (TypeError, ValueError):
+                return default
+        def _float(key, default=0.0):
+            try:
+                return float(s(key, str(default)) or default)
+            except (TypeError, ValueError):
+                return default
+        price_per_gb = _int(f"custom_{kind}_price_per_gb")
+        price_per_day = _int(f"custom_{kind}_price_per_day")
+        if kind == "metered" and not price_per_gb:
+            # Legacy pricing until the admin sets the new per-GB price.
+            price_per_gb = _int("custom_price_per_gb", 9000)
+            if not price_per_day:
+                price_per_day = _int("custom_price_per_day", 1500)
+        days_options = []
+        for part in str(s(f"custom_{kind}_days_options", "")
+                        or "").replace("،", ",").split(","):
+            part = normalize_digits(part).strip()
+            if part.isdigit() and 1 <= int(part) <= 3650:
+                days_options.append(int(part))
+        return {
+            "kind": kind,
+            "enabled": s("custom_plan_enabled", "1") == "1" and
+                       s(f"custom_{kind}_enabled", "0") == "1",
+            "price_per_gb": price_per_gb,
+            "price_per_day": price_per_day,
+            "min_gb": _float(f"custom_{kind}_min_gb", 1),
+            "max_gb": _float(f"custom_{kind}_max_gb", 1000),
+            "days_options": sorted(set(days_options)),
+            "min_days": _int(f"custom_{kind}_min_days", 1),
+            "max_days": _int(f"custom_{kind}_max_days", 365),
+            "panel_id": _int(f"custom_{kind}_panel_id"),
+            "rounding": _int("custom_rounding_toman", 1000),
+        }
+
+    def custom_panel_id(self, kind, cfg=None):
+        """Panel a custom purchase provisions on, or None.
+
+        Admin-chosen panel wins (validated: exists; proxy/DNS must be
+        Redox). 0 = automatic: metered -> panel 1 if healthy else the
+        first healthy panel; proxy/DNS -> first healthy Redox panel.
+        Health itself is checked by the caller (panel_healthy)."""
+        cfg = cfg or self.custom_config(kind)
+        if not cfg:
+            return None
+        if cfg["panel_id"]:
+            panel = self.panel_row(cfg["panel_id"])
+            if not panel:
+                return None
+            if kind in ("proxy", "dns") and \
+                    (panel["type"] or "").lower() != "redox":
+                return None
+            return panel["id"]
+        if kind == "metered":
+            if self.panel_healthy(1):
+                return 1
+            for panel in self.db.all(
+                    "SELECT * FROM panels WHERE active=1 ORDER BY id"):
+                if self.panel_healthy(panel["id"]):
+                    return panel["id"]
+            return 1 if self.panel_row(1) else None
+        for panel in self.db.all(
+                "SELECT * FROM panels WHERE active=1 AND "
+                "lower(type)='redox' ORDER BY id"):
+            if self.panel_healthy(panel["id"]):
+                return panel["id"]
+        return None
+
+    def custom_available(self, kind):
+        """(ok, cfg, panel_id): enabled + priced + sane limits +
+        a healthy panel. Shop entry visibility and checkout guard."""
+        cfg = self.custom_config(kind)
+        if not cfg or not cfg["enabled"] or cfg["price_per_gb"] <= 0:
+            return False, cfg, None
+        if not (0 < cfg["min_gb"] <= cfg["max_gb"] <= 1000) or \
+                not (1 <= cfg["min_days"] <= cfg["max_days"] <= 3650):
+            return False, cfg, None
+        panel_id = self.custom_panel_id(kind, cfg)
+        if not panel_id or not self.panel_healthy(panel_id):
+            return False, cfg, panel_id
+        return True, cfg, panel_id
+
+    def custom_available_kinds(self):
+        return [k for k in CUSTOM_KINDS if self.custom_available(k)[0]]
+
+    def validate_custom_volume(self, kind, gb, days, cfg=None):
+        """Persian error or None for a customer GB/days choice."""
+        cfg = cfg or self.custom_config(kind)
+        if not cfg:
+            return "نوع سرویس دلخواه معتبر نیست."
+        if gb is None or not math.isfinite(float(gb)) or \
+                not cfg["min_gb"] <= float(gb) <= cfg["max_gb"]:
+            return (f"حجم باید بین {cfg['min_gb']:g} تا "
+                    f"{cfg['max_gb']:g} گیگ باشد.")
+        if days is None or int(days) != days or \
+                not cfg["min_days"] <= int(days) <= cfg["max_days"]:
+            return (f"مدت باید بین {cfg['min_days']} تا "
+                    f"{cfg['max_days']} روز باشد.")
+        if cfg["days_options"] and int(days) not in cfg["days_options"]:
+            allowed = "، ".join(str(d) for d in cfg["days_options"])
+            return f"مدت‌های مجاز: {allowed} روز."
+        return None
+
+    def custom_volume_price(self, user, kind, gb, days, cfg=None):
+        """(total, breakdown dict) for custom volume.
+
+        GB x per-GB (+ days x per-day when the admin priced days);
+        metered keeps agent per-GB pricing and the legacy volume
+        tiers; then user discount, first-purchase discount, and
+        rounding UP to the configured step. Discount codes apply on
+        top at preview (same as plan checkout)."""
+        cfg = cfg or self.custom_config(kind)
+        per_gb = cfg["price_per_gb"]
+        agent = bool(user["is_agent"] and user["agent_price_per_gb"]
+                     and kind == "metered")
+        if agent:
+            per_gb = int(user["agent_price_per_gb"])
+        elif kind == "metered":
+            tier2 = float(self.db.setting("custom_tier2_gb", "100") or 100)
+            tier1 = float(self.db.setting("custom_tier1_gb", "50") or 50)
+            pct = 0
+            if gb >= tier2:
+                pct = int(self.db.setting(
+                    "custom_tier2_discount_percent", "30") or 0)
+            elif gb >= tier1:
+                pct = int(self.db.setting(
+                    "custom_tier1_discount_percent", "15") or 0)
+            if pct:
+                per_gb = int(per_gb * (100 - pct) / 100)
+        gb_total = gb * per_gb
+        day_total = days * cfg["price_per_day"]
+        price = int(math.ceil(gb_total + day_total - 1e-9))
+        price = discounted(price, user["discount_percent"])
+        first_pct = int(self.db.setting(
+            "first_purchase_discount_percent", "0") or 0)
+        if first_pct:
+            bought = self.db.one(
+                "SELECT COUNT(*) c FROM orders WHERE tg_id=? AND "
+                "status='completed' AND kind='buy'",
+                (user["tg_id"],))["c"]
+            if not bought:
+                price = discounted(price, first_pct)
+        total = round_up_price(price, cfg["rounding"])
+        return total, {"per_gb": per_gb, "per_day": cfg["price_per_day"],
+                       "gb_total": int(round(gb_total)),
+                       "day_total": int(round(day_total)),
+                       "rounding": cfg["rounding"], "agent": agent}
+
+    def service_renew_amount(self, user, service, plan=None):
+        """Renewal price: plan price, else custom-volume price for a
+        plan-less (custom-bought) service, else legacy extra-GB."""
+        if plan:
+            return self.plan_price(user, plan)
+        cfg = self._custom_renew_cfg(service)
+        if cfg and service["gb"]:
+            total, _b = self.custom_volume_price(
+                user, service_kind_of(service),
+                float(service["gb"]), int(service["days"] or 30), cfg)
+            return total
+        return self.extra_price(user, service["gb"] or 0)
+
     def extra_time_price(self, user, days):
         per_day = int(self.db.setting("extra_price_per_day", "1500") or 1500)
         return discounted(int(round(days * per_day)), user["discount_percent"])
@@ -2227,12 +2621,14 @@ class ShopBot:
 
     def create_order(self, tg_id, kind, amount, plan=None, service=None,
                      gb=None, days=None, panel_id=1, paid_via="card",
-                     discount_code="", reserve_for=None):
+                     discount_code="", reserve_for=None,
+                     product_kind=None):
         panel_username = ""
         if kind in ("buy", "test", "admin_create"):
             panel_username = self.new_panel_username(tg_id)
-        product_kind = plan_kind_of(plan) if plan else \
-            service_kind_of(service) if service else "metered"
+        if product_kind not in PLAN_KINDS:
+            product_kind = plan_kind_of(plan) if plan else \
+                service_kind_of(service) if service else "metered"
         devices = (_row_get(plan, "devices") if plan else
                    _row_get(service, "devices") if service else None)
         cur = self.db.run(
@@ -2247,7 +2643,10 @@ class ShopBot:
              "awaiting_receipt" if paid_via == "card" else "provisioning",
              paid_via, discount_code, panel_username, panel_id, reserve_for,
              product_kind, devices, now_ts(), now_ts()))
-        return self.db.one("SELECT * FROM orders WHERE id=?", (cur.lastrowid,))
+        order = self.db.one("SELECT * FROM orders WHERE id=?",
+                            (cur.lastrowid,))
+        self.log_order_event(order, "created")
+        return order
 
     def _claim_order(self, order_id, from_statuses):
         marks = ",".join("?" * len(from_statuses))
@@ -2285,6 +2684,9 @@ class ShopBot:
             self.db.audit(actor, "provision_failed", f"order={order_id} err={e}")
             self.alert_admins(f"⚠️ خطا در تحویل سفارش #{order_id}: {esc(e)}\n"
                               "از پنل مدیریت می‌توانید دوباره تلاش کنید.")
+            self.log_order_event(
+                self.db.one("SELECT * FROM orders WHERE id=?",
+                            (order_id,)), "failed")
             return False, f"خطا در تحویل: {e}"
         self.db.run("UPDATE orders SET status='completed', updated_at=? WHERE id=?",
                     (now_ts(), order_id))
@@ -2327,10 +2729,10 @@ class ShopBot:
                                   (order["service_id"],))
             if not service:
                 raise panel_drivers.PanelError("سرویس مقصد پیدا نشد")
-            if service_kind_of(service) in ("unlimited", "proxy"):
+            if service_kind_of(service) in ("unlimited", "proxy",
+                                            "dns"):
                 raise panel_drivers.PanelError(
-                    "دستگاه اضافه برای پلن نامحدود/پروکسی تلگرام "
-                    "فروخته نمی‌شود.")
+                    "دستگاه اضافه برای این نوع سرویس فروخته نمی‌شود.")
             count = int(order["gb"] or 1)
             driver = self.driver_for(service["panel_id"])
             modify_devices = getattr(driver, "modify_devices", None)
@@ -2364,13 +2766,38 @@ class ShopBot:
                            or "metered").lower()
         if product_kind in ("unlimited", "proxy"):
             return self._provision_redox_product(order, plan, product_kind)
+        if product_kind == "dns":
+            return self._provision_dns(order, plan)
         driver = self.driver_for(order["panel_id"])
         try:
             info = driver.get_service(order["panel_username"])
             if info is None:
-                info = driver.create_service(
-                    order["panel_username"], float(order["gb"]),
-                    int(order["days"]), note=f"order {order['id']}")
+                if panel and ((panel["type"] or "").lower() in
+                              ("redox", "custom") or
+                              (panel["type"] or "").lower() in
+                              panel_drivers.RECIPE_PANEL_TYPES):
+                    # Credit guard before spending seller credit; a
+                    # wallet-read hiccup must not block a sale the
+                    # server itself would accept, so only a readable
+                    # "insufficient" verdict stops provisioning (the
+                    # wallet checkout then refunds in full).
+                    try:
+                        credit_ok, credit_msg = driver.check_credit(
+                            float(order["gb"]))
+                    except Exception:
+                        credit_ok, credit_msg = True, ""
+                    if not credit_ok:
+                        raise panel_drivers.PanelError(credit_msg)
+                    proto = str(_row_get(plan, "proto", "both")
+                                or "both").lower() if plan else "both"
+                    info = driver.create_service(
+                        order["panel_username"], float(order["gb"]),
+                        int(order["days"]), note=f"order {order['id']}",
+                        proto=proto if proto in PLAN_PROTOS else "both")
+                else:
+                    info = driver.create_service(
+                        order["panel_username"], float(order["gb"]),
+                        int(order["days"]), note=f"order {order['id']}")
         except Exception:
             # Emergency stock fallback when the panel is down.
             if self.db.setting("stock_emergency_enabled", "1") == "1":
@@ -2593,6 +3020,122 @@ class ShopBot:
             self.notify(order["tg_id"], "\n".join(lines))
         return link
 
+    # Whitelisted DNS delivery fields (never the whole raw body:
+    # it may carry fields the customer must not see / we must not log).
+    DNS_DETAIL_KEYS = ("dns", "dnsServers", "dns_servers", "dnsAddress",
+                       "dnsAddresses", "dns_addresses", "primaryDns",
+                       "secondaryDns", "doh", "dohUrl", "dot", "dotHost",
+                       "dnsUrl", "dns_url", "server", "servers",
+                       "endpoint", "endpoints", "links")
+
+    @classmethod
+    def _dns_details(cls, raw):
+        details = {}
+        if not isinstance(raw, dict):
+            return details
+        for key in cls.DNS_DETAIL_KEYS:
+            value = raw.get(key)
+            if value in (None, "", [], {}):
+                continue
+            if isinstance(value, (str, int, float, bool)):
+                details[key] = value
+            elif isinstance(value, list):
+                items = [v for v in value
+                         if isinstance(v, (str, int, float)) or
+                         (isinstance(v, dict) and
+                          any(isinstance(v.get(k), str)
+                              for k in ("uri", "url", "address",
+                                        "host", "name")))]
+                if items:
+                    details[key] = items[:20]
+        return details
+
+    @staticmethod
+    def _dns_detail_lines(details):
+        labels = {"dns": "DNS", "dnsServers": "سرورهای DNS",
+                  "dns_servers": "سرورهای DNS", "dnsAddress": "آدرس DNS",
+                  "dnsAddresses": "آدرس‌های DNS",
+                  "dns_addresses": "آدرس‌های DNS",
+                  "primaryDns": "DNS اصلی", "secondaryDns": "DNS دوم",
+                  "doh": "DoH", "dohUrl": "DoH", "dot": "DoT",
+                  "dotHost": "DoT", "dnsUrl": "لینک DNS",
+                  "dns_url": "لینک DNS", "server": "سرور",
+                  "servers": "سرورها", "endpoint": "نشانی",
+                  "endpoints": "نشانی‌ها", "links": "لینک‌ها"}
+        lines = []
+        for key, value in (details or {}).items():
+            label = labels.get(key, key)
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        uri = item.get("uri") or item.get("url") or \
+                            item.get("address") or item.get("host") or ""
+                        name = item.get("name") or label
+                        if uri:
+                            lines.append(f"{esc(name)}:\n"
+                                         f"<code>{esc(uri)}</code>")
+                    else:
+                        lines.append(f"{label}: <code>{esc(item)}</code>")
+            elif isinstance(value, bool):
+                continue
+            else:
+                lines.append(f"{label}: <code>{esc(value)}</code>")
+        return lines
+
+    def _provision_dns(self, order, plan):
+        """DNS product on Redox (proto=dns config).
+
+        Same money safety as metered: credit guard before creation,
+        crash recovery by label, any failure raises so wallet
+        checkout refunds in full and card orders stay retryable.
+        dns_unavailable / dns_off_for_seller arrive as friendly
+        Persian PanelErrors from the driver."""
+        panel = self.panel_row(order["panel_id"])
+        if not panel or (panel["type"] or "").lower() != "redox":
+            raise panel_drivers.PanelError(
+                "پلن DNS فقط روی پنل ردوکس قابل تحویل است.")
+        driver = self.driver_for(order["panel_id"])
+        gb = float(order["gb"] or (_row_get(plan, "gb") if plan else 0)
+                   or 0)
+        days = int(order["days"] or (_row_get(plan, "days") if plan
+                                     else 30) or 30)
+        info = driver.get_service(order["panel_username"])
+        if info is None:
+            try:
+                credit_ok, credit_msg = driver.check_credit(gb)
+            except Exception:
+                credit_ok, credit_msg = True, ""
+            if not credit_ok:
+                raise panel_drivers.PanelError(credit_msg)
+            info = driver.create_service(
+                order["panel_username"], gb, days,
+                note=f"order {order['id']}", proto="dns")
+        if not info or not info.external_id or not info.sub_url:
+            raise panel_drivers.PanelError(
+                "ردوکس پاسخ ناقص داد (شناسه/لینک DNS ندارد)؛ سفارش "
+                "قابل تلاش دوباره است.")
+        details = self._dns_details(info.raw)
+        expires_at = info.expire_ts or now_ts() + days * DAY
+        self.db.run(
+            "INSERT OR IGNORE INTO services(tg_id,panel_username,plan_id,"
+            "order_id,sub_url,gb,days,price,is_test,panel_id,external_id,"
+            "kind,devices,expires_at,details,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (order["tg_id"], order["panel_username"], order["plan_id"],
+             order["id"], info.sub_url, gb, days, order["amount"], 0,
+             order["panel_id"], info.external_id, "dns", 1, expires_at,
+             json.dumps(details), now_ts()))
+        lines = ["✅ سرویس DNS شما آماده شد.",
+                 f"حجم: {gb:g} گیگ | مدت: {days} روز",
+                 "لینک اشتراک DNS (برای کپی روی آن بزنید):",
+                 f"<code>{esc(info.sub_url)}</code>"]
+        lines += self._dns_detail_lines(details)
+        self.notify(order["tg_id"], "\n".join(lines))
+        service = self.db.one(
+            "SELECT * FROM services WHERE order_id=?", (order["id"],))
+        self.deliver_extras(order["tg_id"], info.sub_url, service)
+        return info.sub_url
+
     def _deliver_stock_item(self, order, item):
         self.db.run(
             "INSERT OR IGNORE INTO services(tg_id,panel_username,plan_id,order_id,"
@@ -2671,6 +3214,18 @@ class ShopBot:
             self.db.run("UPDATE orders SET target_expire=?, target_data_limit=? WHERE id=?",
                         (target_expire, target_limit, order["id"]))
             order = self.db.one("SELECT * FROM orders WHERE id=?", (order["id"],))
+        panel = self.panel_row(service["panel_id"])
+        if panel and ((panel["type"] or "").lower() in ("redox", "custom")
+                      or (panel["type"] or "").lower() in
+                      panel_drivers.RECIPE_PANEL_TYPES) and \
+                float(order["gb"] or 0) > 0:
+            try:
+                credit_ok, credit_msg = driver.check_credit(
+                    float(order["gb"]))
+            except Exception:
+                credit_ok, credit_msg = True, ""
+            if not credit_ok:
+                raise panel_drivers.PanelError(credit_msg)
         info = driver.modify_service(
             service["panel_username"], service["external_id"],
             data_limit_bytes=order["target_data_limit"],
@@ -2681,9 +3236,16 @@ class ShopBot:
         if info and info.expire_ts:
             self.db.run("UPDATE services SET expires_at=? WHERE id=?",
                         (info.expire_ts, service["id"]))
+        if info and info.limit_bytes:
+            self.db.run("UPDATE services SET gb=? WHERE id=?",
+                        (info.limit_bytes / GB, service["id"]))
+        if order["kind"] in ("renew", "reserve") and order["days"]:
+            self.db.run("UPDATE services SET days=? WHERE id=?",
+                        (int(order["days"]), service["id"]))
         self.db.run("UPDATE services SET reminded_expiry=0, reminded_traffic=0 WHERE id=?",
                     (service["id"],))
-        self.notify(order["tg_id"], "✅ سرویس شما به‌روز شد.")
+        label = "سرویس DNS" if kind == "dns" else "سرویس"
+        self.notify(order["tg_id"], f"✅ {label} شما به‌روز شد.")
         return "extended"
 
     def _provision_proxy_extend(self, order, service):
@@ -2777,6 +3339,11 @@ class ShopBot:
             if amount:
                 self.wallet_change(order["tg_id"], amount,
                                    "بازگشت نقدی وفاداری", order_id=order["id"])
+        # Private admin log group (best-effort, never blocks).
+        self.log_order_event(
+            order,
+            "renewed" if order["kind"] in ("renew", "reserve")
+            else "delivered")
         # Trust/report channel (privacy-safe, masked id only).
         channel = self.db.setting("report_channel_id")
         if channel and order["kind"] in ("buy", "wallet_topup", "renew"):
@@ -2844,6 +3411,403 @@ class ShopBot:
     def alert_admins(self, text, reply_markup=None):
         for admin_id in self.admin_ids():
             self.notify(admin_id, text, reply_markup)
+
+    # -- private admin log group (v3.5.0 phase 3) ---------------------
+    # Faoxima-style: one private group per shop DB (main bot and each
+    # builder tenant independently). Every send is best-effort: it
+    # must never block or break purchase/provisioning, so failures
+    # are swallowed, audit-logged, and the admins get ONE DM per
+    # failure streak (cleared by the next successful group send).
+    # Group payloads never carry sub links, proxy passwords, panel
+    # secrets or full card numbers — only ids, amounts, plan names
+    # and card last4.
+    LOG_ORDER_KINDS = ("buy", "renew", "extra", "extra_time",
+                       "extra_device", "reserve", "builder_create",
+                       "builder_renew")
+
+    def log_group_id(self):
+        raw = str(self.db.setting("log_group_id", "") or "").strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            return None
+        return value if value < 0 else None
+
+    def log_category_enabled(self, category):
+        if self.db.setting("log_group_enabled", "1") != "1":
+            return False
+        return self.db.setting(f"log_notify_{category}", "1") == "1"
+
+    def _log_rate_ok(self):
+        """Telegram allows ~20 messages/minute to one group; drop
+        excess log lines instead of earning a 429 storm. Per-process
+        window (cron cycles are short) is enough for bursts."""
+        now = time.monotonic()
+        stamps = [t for t in getattr(self, "_log_send_stamps", [])
+                  if now - t < 60]
+        if len(stamps) >= 20:
+            self._log_send_stamps = stamps
+            return False
+        stamps.append(now)
+        self._log_send_stamps = stamps
+        return True
+
+    def _log_group_failed(self, category, error):
+        safe = re.sub(r"\d{5,}:[A-Za-z0-9_-]{20,}", "••••",
+                      str(error))[:200]
+        log_line(f"[log group {category} failed] {safe}")
+        try:
+            self.db.audit(None, "log_group_send_failed",
+                          f"category={category} err={safe}")
+            group_id = self.log_group_id()
+            marker = str(group_id or "")
+            if marker and self.db.meta_get(
+                    "log_group_fail_notified", "") != marker:
+                self.db.meta_set("log_group_fail_notified", marker)
+                self.alert_admins(
+                    "⚠️ ارسال به گروه لاگ ناموفق بود (ربات از گروه "
+                    "حذف شده یا دسترسی ارسال ندارد؟).\n"
+                    f"خطا: {esc(safe)}\n"
+                    "از مدیریت ← تنظیمات ← 🔔 اعلان و لاگ، گروه را "
+                    "بررسی یا دوباره تنظیم کنید. این هشدار تا اولین "
+                    "ارسال موفق تکرار نمی‌شود.")
+        except Exception:
+            pass
+
+    def _log_group_succeeded(self):
+        try:
+            if self.db.meta_get("log_group_fail_notified", ""):
+                self.db.meta_set("log_group_fail_notified", "")
+        except Exception:
+            pass
+
+    def send_log(self, category, text, reply_markup=None, photo=None):
+        """Best-effort log-group message/photo. Returns True only
+        when actually delivered to the group."""
+        try:
+            group_id = self.log_group_id()
+            if not group_id or not self.log_category_enabled(category):
+                return False
+            if not self._log_rate_ok():
+                self.db.audit(None, "log_group_rate_dropped",
+                              f"category={category}")
+                return False
+            if photo:
+                self.tg.send_photo(group_id, photo, text, reply_markup)
+            else:
+                self.tg.send_message(group_id, text, reply_markup)
+            self._log_group_succeeded()
+            return True
+        except Exception as e:
+            self._log_group_failed(category, e)
+            return False
+
+    def send_log_document(self, category, filename, data, caption):
+        try:
+            group_id = self.log_group_id()
+            if not group_id or not self.log_category_enabled(category):
+                return False
+            if not self._log_rate_ok():
+                self.db.audit(None, "log_group_rate_dropped",
+                              f"category={category}")
+                return False
+            self.tg.send_document_bytes(group_id, filename, data,
+                                        caption=caption)
+            self._log_group_succeeded()
+            return True
+        except Exception as e:
+            self._log_group_failed(category, e)
+            return False
+
+    @staticmethod
+    def _log_redact(text):
+        """Strip anything secret-shaped from free text headed to the
+        log group (a customer may paste their own sub link into a
+        ticket; a panel error may echo a URL)."""
+        text = re.sub(r"https?://\S+", "[لینک حذف شد]", str(text))
+        text = re.sub(r"sk_live_[A-Za-z0-9_\-]+", "••••", text)
+        text = re.sub(r"\d{5,}:[A-Za-z0-9_\-]{20,}", "••••", text)
+        text = re.sub(r"(?:\d[ -]?){15}\d", "••••", text)
+        return text
+
+    def _log_user_label(self, tg_id, username=""):
+        if not username:
+            row = self.db.one(
+                "SELECT username FROM users WHERE tg_id=?", (tg_id,))
+            username = row["username"] if row else ""
+        label = f"<code>{tg_id}</code>"
+        if username:
+            label += f" (@{esc(username)})"
+        return label
+
+    def _log_order_product(self, order):
+        plan = None
+        if _row_get(order, "plan_id"):
+            plan = self.db.one("SELECT * FROM plans WHERE id=?",
+                               (order["plan_id"],))
+        if plan:
+            return f"{esc(plan['name'])} ({plan_spec_fa(plan)})"
+        kind = str(_row_get(order, "product_kind", "metered")
+                   or "metered")
+        label = (f"{PLAN_KIND_ICON.get(kind, '📦')} "
+                 f"{PLAN_KIND_FA.get(kind, kind)}")
+        gb, days = _row_get(order, "gb"), _row_get(order, "days")
+        if gb:
+            label += f" | {float(gb):g} گیگ"
+        if days:
+            label += f" | {int(days)} روز"
+        return label
+
+    def log_order_event(self, order, stage):
+        """created|paid|delivered|renewed|failed|rejected for shop
+        orders; wallet_topup goes to the wallet category instead."""
+        try:
+            if not order or not self.log_group_id():
+                return False
+            kind = order["kind"]
+            if kind == "wallet_topup":
+                return self.log_wallet_event(order, stage)
+            if kind not in self.LOG_ORDER_KINDS:
+                return False
+            titles = {
+                "created": "🛒 سفارش جدید",
+                "paid": "💳 پرداخت سفارش تأیید شد",
+                "delivered": "✅ سفارش پرداخت و تحویل شد",
+                "renewed": "🔄 تمدید انجام شد",
+                "failed": "⚠️ تحویل سفارش ناموفق بود",
+                "rejected": "❌ سفارش رد شد",
+            }
+            paid_via = str(_row_get(order, "paid_via", "") or "")
+            via_fa = self.PAID_VIA_FA.get(
+                paid_via.split(":", 1)[0], paid_via)
+            lines = [
+                f"{titles.get(stage, stage)} — سفارش #{order['id']}",
+                f"نوع: {self.KIND_FA.get(kind, kind)}",
+                f"محصول: {self._log_order_product(order)}",
+                f"مبلغ: {fmt_toman(order['amount'])}"
+                + (f" | پرداخت: {esc(via_fa)}" if via_fa else ""),
+                f"کاربر: {self._log_user_label(order['tg_id'])}",
+            ]
+            return self.send_log("orders", "\n".join(lines))
+        except Exception:
+            return False
+
+    def log_wallet_event(self, order, stage):
+        try:
+            if not self.log_group_id():
+                return False
+            titles = {
+                "created": "💳 درخواست شارژ کیف پول",
+                "delivered": "✅ شارژ کیف پول تأیید شد",
+                "paid": "✅ شارژ کیف پول تأیید شد",
+                "rejected": "❌ درخواست شارژ کیف پول رد شد",
+                "failed": "⚠️ شارژ کیف پول ناموفق بود",
+            }
+            if stage not in titles:
+                return False
+            lines = [
+                f"{titles[stage]} — سفارش #{order['id']}",
+                f"مبلغ: {fmt_toman(order['amount'])}",
+                f"کاربر: {self._log_user_label(order['tg_id'])}",
+            ]
+            last4 = str(_row_get(order, "card_last4", "") or "")
+            if last4:
+                lines.append(f"۴ رقم آخر کارت: {esc(last4[-4:])}")
+            return self.send_log("wallet", "\n".join(lines))
+        except Exception:
+            return False
+
+    def log_receipt(self, order, user, duplicate_of=None):
+        """Receipt photo + details + working approve/reject buttons
+        in the log group (same callbacks as the admin DM; only
+        admins can press them, see the group-callback guard)."""
+        try:
+            if not self.log_group_id():
+                return False
+            dup_note = (f"\n🚨 هشدار: همین رسید قبلاً برای سفارش "
+                        f"#{duplicate_of['id']} ارسال شده!"
+                        if duplicate_of else "")
+            caption = (
+                f"🧾 رسید جدید — سفارش #{order['id']}{dup_note}\n"
+                f"کاربر: {self._log_user_label(order['tg_id'], user['username'] if user else '')}\n"
+                f"نوع: {self.KIND_FA.get(order['kind'], order['kind'])}"
+                f" | محصول: {self._log_order_product(order)}\n"
+                f"مبلغ: {fmt_toman(order['amount'])}")
+            last4 = str(_row_get(order, "card_last4", "") or "")
+            if last4:
+                caption += f"\n۴ رقم آخر کارت: {esc(last4[-4:])}"
+            buttons = kb([[("✅ تأیید", f"adm_approve:{order['id']}",
+                            "success"),
+                           ("❌ رد رسید", f"adm_reject:{order['id']}",
+                            "danger")]])
+            photo = _row_get(order, "receipt_file_id", "") or None
+            return self.send_log("receipts", caption, buttons,
+                                 photo=photo)
+        except Exception:
+            return False
+
+    def log_new_user(self, user):
+        try:
+            if not self.log_group_id():
+                return False
+            if not user or self.is_admin(user["tg_id"]):
+                return False
+            referred = _row_get(user, "referred_by")
+            text = ("👤 کاربر جدید ربات را شروع کرد\n"
+                    f"کاربر: {self._log_user_label(user['tg_id'], user['username'])}"
+                    + (f"\nنام: {esc(user['first_name'])}"
+                       if _row_get(user, "first_name") else "")
+                    + (f"\nمعرف: <code>{referred}</code>"
+                       if referred else ""))
+            return self.send_log("new_user", text)
+        except Exception:
+            return False
+
+    def log_ticket_event(self, ticket_id, user, category, stage,
+                         body=""):
+        try:
+            if not self.log_group_id():
+                return False
+            if stage == "opened":
+                text = (f"🎫 تیکت جدید #{ticket_id} "
+                        f"({esc(category or 'سایر')})\n"
+                        f"کاربر: {self._log_user_label(user['tg_id'], user['username'])}\n\n"
+                        f"{esc(self._log_redact(str(body)[:800]))}")
+                # Reply button works from the group: the prompt and
+                # the admin's answer go through their private chat,
+                # never as group messages (see group-callback guard).
+                return self.send_log(
+                    "tickets", text,
+                    kb([[("✉️ پاسخ",
+                          f"adm_ticket_reply:{ticket_id}")]]))
+            # first admin reply; body stays out of the group
+            text = (f"✉️ اولین پاسخ مدیریت به تیکت #{ticket_id} "
+                    "ارسال شد.")
+            return self.send_log("tickets", text)
+        except Exception:
+            return False
+
+    def log_panel_event(self, panel, ok, message):
+        title = ("✅ پنل دوباره وصل شد" if ok
+                 else "🚨 پنل پاسخ نمی‌دهد")
+        text = (f"{title}: «{esc(panel['name'])}»\n"
+                f"{esc(self._log_redact(str(message)[:300]))}")
+        if not ok:
+            text += "\nفروش پلن‌های این پنل تا برگشت آن متوقف است."
+        return self.send_log("panel", text)
+
+    def check_low_credit(self, panel, credit_gb):
+        """Alert once when Redox credit drops below the threshold;
+        re-arm only after it recovers to/above the threshold."""
+        try:
+            if credit_gb is None or not self.log_group_id() or \
+                    not self.log_category_enabled("low_credit"):
+                return False
+            credit = float(credit_gb)
+            credit_label = "اعتبار ردوکس" if \
+                (panel["type"] or "").lower() == "redox" else "اعتبار پنل"
+            threshold = float(
+                self.db.setting("log_low_credit_gb", "10") or 0)
+            marker = f"log_low_credit_alerted:{panel['id']}"
+            if threshold <= 0 or credit >= threshold:
+                if self.db.meta_get(marker, ""):
+                    self.db.meta_set(marker, "")
+                    if threshold > 0:
+                        self.send_log(
+                            "low_credit",
+                            f"✅ {credit_label} «{esc(panel['name'])}» "
+                            f"برگشت: {credit:g} گیگ "
+                            f"(آستانه {threshold:g} گیگ).")
+                return False
+            if self.db.meta_get(marker, ""):
+                return False  # already alerted; no spam
+            self.db.meta_set(marker, "1")
+            return self.send_log(
+                "low_credit",
+                f"💰 {credit_label} «{esc(panel['name'])}» کم شده است: "
+                f"<b>{credit:g} گیگ</b> (آستانه هشدار: "
+                f"{threshold:g} گیگ).\n"
+                "قبل از تمام‌شدن اعتبار، آن را شارژ کنید؛ فروش "
+                "حجمی/نامحدود/پروکسی/DNS به اعتبار وابسته است.")
+        except Exception:
+            return False
+
+    def set_log_group(self, actor, chat_id, title=""):
+        """Verify the bot can post, then save. Returns (ok, msg_fa).
+        Used by /setlog inside the group and manual-id entry."""
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return False, "آیدی گروه معتبر نیست."
+        if chat_id >= 0:
+            return False, ("آیدی گروه باید منفی باشد "
+                           "(مثل <code>-1001234567890</code>).")
+        try:
+            self.tg.send_message(
+                chat_id,
+                "✅ این گروه به‌عنوان <b>گروه لاگ مدیریت</b> "
+                f"«{esc(self.brand())}» تنظیم شد.\n"
+                "از این به بعد اعلان‌های انتخاب‌شده (رسید، سفارش، "
+                "بکاپ و…) همین‌جا می‌آید.\n"
+                "⚠️ گروه را <b>خصوصی</b> نگه دارید و فقط ادمین‌ها "
+                "را عضو کنید؛ فایل بکاپ دیتابیس حساس است.")
+        except Exception as e:
+            safe = re.sub(r"\d{5,}:[A-Za-z0-9_-]{20,}", "••••",
+                          str(e))[:200]
+            return False, ("ربات نتوانست در آن گروه پیام بفرستد؛ "
+                           "مطمئن شوید ربات عضو گروه است و اجازه "
+                           f"ارسال دارد.\nخطا: {esc(safe)}")
+        self.db.set_setting("log_group_id", str(chat_id))
+        self.db.set_setting("log_group_title", str(title or "")[:120])
+        self.db.set_setting("log_group_enabled", "1")
+        self._log_group_succeeded()
+        self.db.audit(actor, "log_group_set", f"chat={chat_id}")
+        return True, "گروه لاگ تنظیم شد و پیام تست در گروه ارسال شد. ✅"
+
+    def remove_log_group(self, actor):
+        self.db.set_setting("log_group_id", "")
+        self.db.set_setting("log_group_title", "")
+        self.db.audit(actor, "log_group_removed")
+        return True, "گروه لاگ حذف شد؛ اعلان‌ها دیگر به گروه نمی‌روند."
+
+    def test_log_group(self, actor=None):
+        group_id = self.log_group_id()
+        if not group_id:
+            return False, "هنوز گروه لاگی تنظیم نشده است."
+        try:
+            self.tg.send_message(
+                group_id,
+                "🧪 پیام تست گروه لاگ — اتصال برقرار است. ✅\n"
+                "⚠️ این گروه باید خصوصی بماند؛ بکاپ دیتابیس حساس است.")
+            self._log_group_succeeded()
+            self.db.audit(actor, "log_group_test", "ok")
+            return True, "پیام تست در گروه لاگ ارسال شد. ✅"
+        except Exception as e:
+            self._log_group_failed("test", e)
+            safe = re.sub(r"\d{5,}:[A-Za-z0-9_-]{20,}", "••••",
+                          str(e))[:200]
+            return False, (f"ارسال تست ناموفق بود: {esc(safe)}\n"
+                           "ربات هنوز عضو گروه هست و اجازه ارسال دارد؟")
+
+
+    def _update_receipt_message(self, decision):
+        """After an approve/reject decision, stamp the original
+        receipt message (group or admin DM) and drop its buttons so
+        nobody presses them twice. Best-effort."""
+        info = getattr(self, "_receipt_cb", None)
+        self._receipt_cb = None
+        if not info:
+            return
+        chat_id, message_id, original, is_caption = info
+        text = (original + "\n" + decision) if original else decision
+        try:
+            empty = {"inline_keyboard": []}
+            if is_caption and hasattr(self.tg, "edit_caption"):
+                self.tg.edit_caption(chat_id, message_id, text, empty)
+            elif hasattr(self.tg, "edit_message"):
+                self.tg.edit_message(chat_id, message_id, text, empty)
+        except Exception:
+            pass
 
     def admin_ids(self):
         extra = self.db.setting("extra_admin_ids", "")
@@ -3516,6 +4480,103 @@ class ShopBot:
                         (new_external_id, service_id))
         self.db.audit(actor, "service_link_revoked", f"service={service_id}")
         return True, new_url
+
+    def customer_reset_quote(self, service):
+        """(allowed, Persian quote text) for a customer reset.
+
+        Redox reset-traffic is a financial op (prepaid: costs the
+        used volume of seller credit), so the quote is shown BEFORE
+        the customer confirms; other panels reset free."""
+        panel = self.panel_row(service["panel_id"])
+        if not panel or (panel["type"] or "").lower() != "redox":
+            return True, "مصرف سرویس صفر می‌شود؟"
+        try:
+            quote = self.driver_for(
+                service["panel_id"]).reset_quote(service["external_id"])
+        except Exception as e:
+            return False, f"استعلام ریست مصرف ناموفق بود: {e}"
+        if quote.get("allowed") is False:
+            reason = quote.get("reason") or quote.get("message") or ""
+            return False, ("ریست مصرف این سرویس فعلاً مجاز نیست" +
+                           (f": {reason}" if reason else "."))
+        cost = quote.get("costGb")
+        billing = str(quote.get("billing") or "").lower()
+        lines = ["♻️ مصرف این سرویس صفر شود؟"]
+        if cost is not None:
+            try:
+                lines.append(f"هزینه ریست برای فروشگاه: {float(cost):g} گیگ "
+                             "از اعتبار ردوکس")
+            except (TypeError, ValueError):
+                pass
+        if billing == "live":
+            lines.append("حالت صورتحساب: به‌ازای مصرف")
+        elif billing == "prepaid":
+            lines.append("حالت صورتحساب: پیش‌پرداخت")
+        lines.append("حجم و زمان باقی‌مانده سرویس شما تغییری نمی‌کند.")
+        return True, "\n".join(lines)
+
+    def customer_service_action(self, actor, service_id, action,
+                                owner_id=None):
+        """Customer reset-traffic / pause / resume on their own
+        service. Returns (ok, Persian message)."""
+        service = self.db.one("SELECT * FROM services WHERE id=?",
+                              (service_id,))
+        if not service or (owner_id is not None
+                           and service["tg_id"] != owner_id):
+            return False, "سرویس پیدا نشد."
+        kind = service_kind_of(service)
+        if kind == "proxy":
+            return False, "پروکسی تلگرام این عملیات را ندارد."
+        if action == "reset" and \
+                self.db.setting("customer_reset_enabled", "1") != "1":
+            return False, "ریست مصرف توسط مدیریت غیرفعال شده است."
+        if action in ("pause", "resume") and \
+                self.db.setting("customer_pause_enabled", "1") != "1":
+            return False, "توقف/ادامه سرویس توسط مدیریت غیرفعال شده است."
+        if self.rate_limited(actor, f"svc_{action}", limit=10):
+            return False, "درخواست‌های شما زیاد شده؛ کمی بعد تلاش کنید."
+        driver = self.driver_for(service["panel_id"])
+        try:
+            if action == "reset":
+                if kind == "unlimited":
+                    return False, "پلن نامحدود ریست مصرف ندارد."
+                driver.reset_usage(service["panel_username"],
+                                   service["external_id"])
+                message = "♻️ مصرف سرویس صفر شد."
+            elif action == "pause":
+                if kind == "unlimited":
+                    driver.pause_unlimited(service["external_id"])
+                elif hasattr(driver, "pause_service"):
+                    driver.pause_service(service["panel_username"],
+                                         service["external_id"])
+                else:
+                    driver.modify_service(
+                        service["panel_username"],
+                        service["external_id"], enable=False)
+                self.db.run("UPDATE services SET status='disabled' "
+                            "WHERE id=?", (service_id,))
+                message = ("⏸ سرویس متوقف شد؛ هر وقت خواستید از همین‌جا "
+                           "ادامه‌اش دهید.")
+            elif action == "resume":
+                if kind == "unlimited":
+                    driver.resume_unlimited(service["external_id"])
+                elif hasattr(driver, "resume_service"):
+                    driver.resume_service(service["panel_username"],
+                                          service["external_id"])
+                else:
+                    driver.modify_service(
+                        service["panel_username"],
+                        service["external_id"], enable=True)
+                self.db.run("UPDATE services SET status='active' "
+                            "WHERE id=?", (service_id,))
+                message = "▶️ سرویس دوباره فعال شد."
+            else:
+                return False, "عملیات نامعتبر."
+        except Exception as e:
+            return False, str(e)
+        self.db.audit(actor, f"customer_service_{action}",
+                      f"service={service_id}")
+        return True, message
 
     def claim_stock(self, order, category="normal"):
         item = self.db.one("SELECT * FROM stock WHERE order_id=?",
@@ -4702,7 +5763,8 @@ class ShopBot:
                 log_line(f"[builder periodic error] {e}")
         for task in (self._scheduled_broadcasts, self._auto_renewals,
                      self._activate_reserves, self._send_reminders,
-                     self._health_checks, self._scheduled_backup):
+                     self._health_checks, self._scheduled_backup,
+                     self._log_expiry_summary):
             try:
                 task()
             except Exception as e:  # one task never kills the rest
@@ -4746,8 +5808,7 @@ class ShopBot:
                                (service["tg_id"],))
             plan = self.db.one("SELECT * FROM plans WHERE id=?",
                                (service["plan_id"],)) if service["plan_id"] else None
-            amount = self.plan_price(user, plan) if plan else \
-                self.extra_price(user, service["gb"] or 0)
+            amount = self.service_renew_amount(user, service, plan)
             cur = self.db.conn.execute(
                 "UPDATE users SET wallet=wallet-? WHERE tg_id=? AND wallet>=?",
                 (amount, service["tg_id"], amount))
@@ -4871,6 +5932,64 @@ class ShopBot:
                 self.alert_admins(
                     f"🚨 پنل «{esc(panel['name'])}» پاسخ نمی‌دهد: {esc(msg)}\n"
                     "فروش پلن‌های این پنل تا برگشت آن متوقف است.")
+                self.log_panel_event(panel, False, msg)
+            elif ok and was_ok == 0:
+                self.alert_admins(
+                    f"✅ پنل «{esc(panel['name'])}» دوباره وصل شد: "
+                    f"{esc(msg)}\nفروش پلن‌هایش از سر گرفته شد.")
+                self.log_panel_event(panel, True, msg)
+            # Redox credit rides along with the health test (the
+            # driver caches it); persist + low-credit alert (deduped).
+            credit = getattr(self._drivers.get(panel["id"]),
+                             "last_credit_gb", None)
+            if credit is not None and (
+                    (panel["type"] or "").lower() == "redox" or
+                    self._cpw_is_custom_panel(panel)):
+                try:
+                    self.db.run(
+                        "UPDATE panels SET last_credit_gb=? WHERE id=?",
+                        (float(credit), panel["id"]))
+                except Exception:
+                    pass
+                self.check_low_credit(panel, credit)
+
+    def _log_expiry_summary(self):
+        """Once per Tehran day: how many active services expire
+        within the configured window (count only, no customer
+        identifiers). Silent when nothing expires or no group."""
+        try:
+            if not self.log_group_id() or \
+                    not self.log_category_enabled("expiry"):
+                return
+            today = jalali_date()
+            if self.db.meta_get("log_expiry_summary_day", "") == today:
+                return
+            self.db.meta_set("log_expiry_summary_day", today)
+            days = int(float(self.db.setting(
+                "log_expiry_summary_days", "3") or 3))
+            if days <= 0:
+                return
+            now = now_ts()
+            rows = self.db.all(
+                "SELECT expires_at FROM services WHERE status='active' "
+                "AND expires_at IS NOT NULL AND expires_at>=? "
+                "AND expires_at<=?", (now, now + days * DAY))
+            if not rows:
+                return
+            per_day = {}
+            for row in rows:
+                left = max(0, int((row["expires_at"] - now) // DAY))
+                per_day[left] = per_day.get(left, 0) + 1
+            detail = "، ".join(
+                f"{count} سرویس تا {left} روز دیگر"
+                for left, count in sorted(per_day.items()))
+            self.send_log(
+                "expiry",
+                f"⏰ خلاصه انقضای امروز ({fa_num(today)}):\n"
+                f"{len(rows)} سرویس فعال در {days} روز آینده "
+                f"منقضی می‌شود ({detail}).")
+        except Exception as e:
+            log_line(f"[log expiry summary error] {e}")
 
     def _scheduled_backup(self):
         hours = int(self.db.setting("backup_interval_hours", "24") or 0)
@@ -4882,9 +6001,17 @@ class ShopBot:
         self.db.meta_set("last_backup", now_ts())
         self.send_backup()
 
-    def send_backup(self):
-        import io
-        buf = io.BytesIO()
+    def send_backup(self, destination=None, caption=None):
+        """DB snapshot to admin DMs and/or the private log group.
+
+        destination: None = the log_backup_destination setting
+        (dm|group|both; no group configured -> DM, the legacy
+        behaviour), or an explicit "dm"/"group"/"both" (the
+        «🗄 بکاپ الان» button forces "group"). The backup category
+        toggle gates only the group copy. If the group copy fails,
+        admins still get the file by DM (plus the one-time failure
+        DM from send_log_document) so a kicked bot never silently
+        stops backups. Returns {"dm": n, "group": bool}."""
         # Online backup API: consistent snapshot without stopping the bot.
         dest = sqlite3.connect(":memory:")
         self.db.conn.backup(dest)
@@ -4892,13 +6019,29 @@ class ShopBot:
         if data is None:
             data = Path(self.db.path).read_bytes()
         stamp = datetime.now().strftime("%Y%m%d-%H%M")
-        for admin_id in self.admin_ids():
-            try:
-                self.tg.send_document_bytes(
-                    admin_id, f"mashti-backup-{stamp}.db", data,
-                    caption="🗄 پشتیبان خودکار دیتابیس")
-            except Exception:
-                pass
+        filename = f"mashti-backup-{stamp}.db"
+        caption = caption or "🗄 پشتیبان دیتابیس"
+        if destination not in ("dm", "group", "both"):
+            destination = self.db.setting(
+                "log_backup_destination", "both")
+            if destination not in ("dm", "group", "both"):
+                destination = "both"
+        group_sent = False
+        if destination in ("group", "both") and self.log_group_id():
+            group_sent = self.send_log_document(
+                "backup", filename, data,
+                caption + "\n⚠️ فایل حساس است؛ گروه را خصوصی نگه دارید.")
+        dm_sent = 0
+        if destination == "dm" or destination == "both" or \
+                (destination == "group" and not group_sent):
+            for admin_id in self.admin_ids():
+                try:
+                    self.tg.send_document_bytes(
+                        admin_id, filename, data, caption=caption)
+                    dm_sent += 1
+                except Exception:
+                    pass
+        return {"dm": dm_sent, "group": group_sent}
 
     # -- menus (v1.2.0 layout engine) -------------------------------------------
     def menu_layout(self, which):
@@ -4961,6 +6104,10 @@ class ShopBot:
             toggle = MENU_TOGGLE_SETTING.get(btn["id"])
             if toggle and self.db.setting(toggle, "1") != "1":
                 return False
+            if btn["id"] == "custom_plan":
+                # Visible only when a custom type is enabled, priced
+                # and its panel is healthy (same guard as checkout).
+                return bool(self.custom_available_kinds())
             feature = MENU_FEATURE_SETTING.get(btn["id"])
             if feature and self.db.setting(feature, "1") != "1":
                 return False
@@ -5472,14 +6619,18 @@ class ShopBot:
         chat = msg.get("chat") or {}
         chat_id = chat.get("id", tg_id)
         if chat.get("type") in ("group", "supergroup", "channel"):
-            return  # private-chat product; never spam groups / leak wallet
+            return self.handle_group_message(msg, chat, tg_id)
         text = (msg.get("text") or msg.get("caption") or "").strip()
         referred_by = None
         if text.split()[0].split("@")[0] == "/start" if text else False:
             m = re.search(r"ref_(\d+)", text)
             if m:
                 referred_by = int(m.group(1))
+        existed = self.db.one("SELECT 1 FROM users WHERE tg_id=?",
+                              (tg_id,))
         user = self.db.ensure_user(tg_id, username, first_name, referred_by)
+        if not existed:
+            self.log_new_user(user)
         if user["banned"] and not self.is_admin(tg_id):
             self.tg.send_message(chat_id, "⛔ دسترسی شما به ربات محدود شده است.")
             return
@@ -5521,6 +6672,16 @@ class ShopBot:
         if cmd == "/admin":
             self.db.set_state(tg_id, "")
             return self.show_admin(chat_id, user)
+        if cmd in ("/setlog", "/unsetlog"):
+            self.tg.send_message(
+                chat_id,
+                "🔔 این دستور را داخل گروه خصوصی لاگ بفرستید: "
+                "ربات را به گروه اضافه کنید و آنجا "
+                "<code>/setlog</code> را بزنید. تنظیمات کامل: "
+                "/admin ← تنظیمات ← 🔔 اعلان و لاگ.",
+                kb([[("🔔 گروه لاگ", "adm_loggroup")],
+                    [("🏠 خانه", "home")]]))
+            return
         if self.builder_mode and cmd == "/create":
             return self.builder_start_create(chat_id, user)
         if self.builder_mode and cmd == "/mybots":
@@ -5573,7 +6734,9 @@ class ShopBot:
                 not state.startswith("adm_"):
             if self.route_menu_label(chat_id, user, text):
                 return
-        if text.startswith("/"):
+        if text.startswith("/") and not state.startswith("adm_"):
+            # Mid-admin-flow text starting with "/" is input, not a
+            # command (e.g. a custom-panel endpoint path /api/users).
             self.tg.send_message(
                 chat_id, "این دستور را نمی‌شناسم. 🤔 از منوی زیر انتخاب کنید:",
                 kb([[("🏠 خانه", "home")]]))
@@ -5595,6 +6758,36 @@ class ShopBot:
             return
         self.show_main(chat_id, user)
 
+    def handle_group_message(self, msg, chat, tg_id):
+        """The bot is silent in groups except for the log-group
+        setup commands from an admin: /setlog makes this group the
+        private admin log group, /unsetlog removes it. Everything
+        else (including non-admin commands) is ignored — no reply,
+        no user row, no wallet/menu leakage."""
+        if chat.get("type") not in ("group", "supergroup"):
+            return
+        text = (msg.get("text") or "").strip()
+        cmd = text.split()[0].split("@")[0].lower() if text else ""
+        if cmd not in ("/setlog", "/unsetlog"):
+            return
+        if not self.is_admin(tg_id):
+            return  # silent: do not confirm admin-only commands
+        chat_id = chat.get("id")
+        if cmd == "/setlog":
+            ok, message = self.set_log_group(
+                tg_id, chat_id, chat.get("title", ""))
+            if not ok:
+                self.notify(tg_id, "⚠️ " + message)
+            return
+        if self.log_group_id() == chat_id:
+            self.remove_log_group(tg_id)
+            try:
+                self.tg.send_message(
+                    chat_id, "🗑 این گروه دیگر گروه لاگ نیست؛ "
+                    "اعلان‌ها به اینجا نمی‌آیند.")
+            except Exception:
+                pass
+
     def _setup_command(self, chat_id, tg_id, text):
         parts = text.split()
         code = parts[1] if len(parts) > 1 else ""
@@ -5614,32 +6807,90 @@ class ShopBot:
         self.tg.send_message(chat_id, "✅ شما به‌عنوان ادمین ثبت شدید. /admin")
 
     # -- customer flows -----------------------------------------------------
+    def shop_kind_counts(self):
+        """Active, healthy-panel plan count per product kind."""
+        counts = {}
+        for plan in self.db.all(
+                "SELECT kind, panel_id FROM plans WHERE active=1"):
+            if self.panel_healthy(plan["panel_id"]):
+                kind = plan_kind_of(plan)
+                counts[kind] = counts.get(kind, 0) + 1
+        return counts
+
     def show_categories(self, chat_id, user):
-        cats = self.db.all(
-            "SELECT DISTINCT category FROM plans WHERE active=1 ORDER BY category")
-        if not cats:
+        """Shop entry: categories BY TYPE, shown only when that type
+        actually has sellable products (active plan on a healthy
+        panel), plus حجم دلخواه when a custom type is available."""
+        counts = self.shop_kind_counts()
+        custom_kinds = self.custom_available_kinds()
+        if not counts and not custom_kinds:
             rows = [[("🏠 خانه", "home")]]
-            text = "فعلاً پلنی برای فروش فعال نیست؛ کمی بعد سر بزنید. 🙏"
+            text = ("فعلاً پلنی برای فروش فعال نیست؛ کمی بعد سر "
+                    "بزنید. 🙏")
             if self.is_admin(user["tg_id"]):
-                text = ("هنوز پلن فعالی ندارید. از چک‌لیست راه‌اندازی، "
-                        "پنل و پلن‌ها را تنظیم و فعال کنید.")
+                text = ("هنوز محصول فعالی برای فروش ندارید. از "
+                        "چک‌لیست راه‌اندازی، پنل و پلن‌ها را تنظیم و "
+                        "فعال کنید؛ یا در تنظیمات ← فروش، حجم دلخواه "
+                        "را قیمت‌گذاری و روشن کنید.")
                 rows = [[("🚀 راه‌اندازی", "adm_sec_setup")],
                         [("🏠 خانه", "home")]]
             self.tg.send_message(chat_id, text, kb(rows))
             return
-        # Index, not the (possibly long Persian) name: callback_data
-        # is capped at 64 bytes by Telegram.
-        rows = [[(f"📍 {c['category']}", f"cat:{i}")]
-                for i, c in enumerate(cats)]
+        labels = {"metered": "📦 حجمی", "unlimited": "♾️ نامحدود",
+                  "proxy": "✈️ پروکسی", "dns": "🌐 DNS"}
+        buttons = [(labels[kind], f"kindcat:{kind}")
+                   for kind in PLAN_KINDS if counts.get(kind)]
+        if custom_kinds:
+            buttons.append(("🎛 حجم دلخواه", "custom_plan"))
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         rows.append([("🏠 خانه", "home")])
         self._send_banner(chat_id, "banner_products_file_id")
-        self.tg.send_message(chat_id, "دسته‌بندی / موقعیت را انتخاب کنید:", kb(rows))
+        self.tg.send_message(chat_id, "🛒 چه نوع سرویسی می‌خواهید؟",
+                             kb(rows))
+
+    def show_plans_by_kind(self, chat_id, user, kind, page=0):
+        kind = str(kind or "").lower()
+        if kind not in PLAN_KINDS:
+            return self.show_categories(chat_id, user)
+        plans = [p for p in self.db.all(
+            "SELECT * FROM plans WHERE active=1 AND "
+            "COALESCE(kind,'metered')=? ORDER BY category, sort, price",
+            (kind,)) if self.panel_healthy(p["panel_id"])]
+        if not plans:
+            self.tg.send_message(
+                chat_id, "⚠️ این نوع سرویس موقتاً در دسترس نیست؛ "
+                         "کمی بعد دوباره تلاش کنید.",
+                kb([[("🔙 فروشگاه", "buy"), ("🏠 خانه", "home")]]))
+            return
+        page_items, page, pages = paginate(plans, page)
+        rows = []
+        for plan in page_items:
+            price = self.plan_price(user, plan)
+            label = (f"{plan['name']} | {plan_spec_fa(plan)} | "
+                     f"{fmt_toman(price)}")
+            if (plan["category"] or "عمومی") != "عمومی":
+                label += f" | 📍 {plan['category']}"
+            rows.append([(label, f"plan:{plan['id']}")])
+        pager = pager_row(f"kindcat:{kind}", page, pages)
+        if pager:
+            rows.append(pager)
+        rows.append([("🔙 فروشگاه", "buy"), ("🏠 خانه", "home")])
+        title = (f"{PLAN_KIND_ICON[kind]} پلن‌های "
+                 f"{PLAN_KIND_FA[kind]}:")
+        self.tg.send_message(chat_id, title, kb(rows))
 
     def show_plans(self, chat_id, user, category, page=0, cat_index=None):
         plans = self.db.all(
             "SELECT p.*, pn.name panel_name FROM plans p "
             "LEFT JOIN panels pn ON pn.id=p.panel_id "
             "WHERE p.active=1 AND p.category=? ORDER BY p.sort, p.price", (category,))
+        plans = [p for p in plans if self.panel_healthy(p["panel_id"])]
+        if not plans:
+            self.tg.send_message(
+                chat_id, "⚠️ پلن‌های این دسته موقتاً در دسترس نیستند؛ "
+                         "کمی بعد دوباره تلاش کنید.",
+                kb([[("🔙 دسته‌بندی‌ها", "buy"), ("🏠 خانه", "home")]]))
+            return
         page_items, page, pages = paginate(plans, page)
         rows = []
         for plan in page_items:
@@ -5687,7 +6938,7 @@ class ShopBot:
                      f"pay_gateway:{plan_id}:{nonce}:{gw}")
                     for gw in self.active_gateways()]
         rows += [gateways[i:i + 2] for i in range(0, len(gateways), 2)]
-        rows.append([("🔙 پلن‌ها", "buy"),
+        rows.append([("🔙 پلن‌ها", f"kindcat:{plan_kind_of(plan)}"),
                      ("🏠 خانه", "home")])
         kind_note = {
             "unlimited": "\n♾️ حجم نامحدود؛ تمدید با خرید پلن جدید "
@@ -5695,6 +6946,8 @@ class ShopBot:
                          "انقضایش کار می‌کند.",
             "proxy": "\n✈️ پروکسی تلگرام؛ بعد از پرداخت لینک اتصال "
                      "و مشخصات سرور تحویل داده می‌شود.",
+            "dns": "\n🌐 سرویس DNS؛ بعد از پرداخت لینک اشتراک DNS "
+                   "و آدرس‌های DNS تحویل داده می‌شود.",
         }.get(plan_kind_of(plan), "")
         self.tg.send_message(
             chat_id,
@@ -5702,6 +6955,260 @@ class ShopBot:
             f"{kind_note}\nقیمت: {fmt_toman(price)}"
             f"{discount_note}\n"
             f"موجودی کیف پول: {fmt_toman(user['wallet'])}", kb(rows))
+
+    # -- custom volume flow (حجم دلخواه) --------------------------------
+    def show_custom_kinds(self, chat_id, user):
+        kinds = self.custom_available_kinds()
+        if not kinds:
+            self.tg.send_message(
+                chat_id, "🎛 حجم دلخواه فعلاً در دسترس نیست؛ از "
+                         "پلن‌های آماده خرید کنید یا کمی بعد سر بزنید.",
+                kb([[("🛒 خرید سرویس", "buy", "primary")],
+                    [("🏠 خانه", "home")]]))
+            return
+        rows = []
+        for kind in kinds:
+            cfg = self.custom_config(kind)
+            rows.append([(f"{PLAN_KIND_ICON[kind]} {PLAN_KIND_FA[kind]}"
+                          f" — هر گیگ {fmt_toman(cfg['price_per_gb'])}",
+                          f"custom_kind:{kind}")])
+        rows.append([("🔙 فروشگاه", "buy"), ("🏠 خانه", "home")])
+        self.tg.send_message(
+            chat_id, "🎛 <b>حجم دلخواه</b>\nنوع سرویس را انتخاب کنید؛ "
+                     "حجم و مدت را خودتان تعیین می‌کنید:", kb(rows))
+
+    def _custom_renew_cfg(self, service):
+        """(cfg or None): custom renewal usable for this service."""
+        kind = service_kind_of(service)
+        if kind not in CUSTOM_KINDS:
+            return None
+        cfg = self.custom_config(kind)
+        if not cfg["enabled"] or cfg["price_per_gb"] <= 0:
+            return None
+        if not self.panel_healthy(service["panel_id"]):
+            return None
+        return cfg
+
+    def prompt_custom_gb(self, chat_id, user, kind, service=None):
+        if service is not None:
+            cfg = self._custom_renew_cfg(service)
+            back = (("🔙 سرویس", f"svc:{service['id']}"))
+        else:
+            ok, cfg, _panel = self.custom_available(kind)
+            if not ok:
+                cfg = None
+            back = ("🔙 حجم دلخواه", "custom_plan")
+        if not cfg:
+            self.tg.send_message(
+                chat_id, "⚠️ حجم دلخواه این نوع سرویس فعلاً در دسترس "
+                         "نیست و مبلغی از شما گرفته نشد.",
+                kb([[("🛒 خرید سرویس", "buy")], [("🏠 خانه", "home")]]))
+            return
+        pending = self.db.state_data(user).get("discount_code", "")
+        self.db.set_state(user["tg_id"], "awaiting_custom_gb",
+                          {"kind": kind, "discount_code": pending,
+                           "service_id": service["id"] if service else None})
+        title = ("🎛 تمدید دلخواه" if service else "🎛 حجم دلخواه")
+        self.tg.send_message(
+            chat_id,
+            f"{title} {PLAN_KIND_ICON[kind]} {PLAN_KIND_FA[kind]}\n"
+            f"قیمت هر گیگ: {fmt_toman(cfg['price_per_gb'])}"
+            + (f" | هر روز: {fmt_toman(cfg['price_per_day'])}"
+               if cfg["price_per_day"] else "")
+            + f"\nچند گیگ می‌خواهید؟ (بین {cfg['min_gb']:g} تا "
+              f"{cfg['max_gb']:g} گیگ؛ اعشاری هم می‌شود، مثال: "
+              "<code>۲٫۵</code>)",
+            kb([[back, ("❌ لغو", "home")]]))
+
+    def prompt_custom_days(self, chat_id, user, kind, gb,
+                           service_id=None):
+        cfg = self.custom_config(kind)
+        pending = self.db.state_data(user).get("discount_code", "")
+        self.db.set_state(user["tg_id"], "awaiting_custom_days",
+                          {"kind": kind, "gb": gb,
+                           "discount_code": pending,
+                           "service_id": service_id})
+        back = (("🔙 سرویس", f"svc:{service_id}") if service_id
+                else ("🔙 حجم دلخواه", "custom_plan"))
+        if cfg["days_options"]:
+            rows = []
+            for days in cfg["days_options"]:
+                total, _b = self.custom_volume_price(
+                    user, kind, gb, days, cfg)
+                rows.append([(f"📅 {days} روز — {fmt_toman(total)}",
+                              f"custom_days:{kind}:{days}")])
+            rows.append([back, ("❌ لغو", "home")])
+            self.tg.send_message(
+                chat_id, f"🎛 {gb:g} گیگ {PLAN_KIND_FA[kind]} — "
+                         "مدت را انتخاب کنید:", kb(rows))
+        else:
+            self.tg.send_message(
+                chat_id, f"🎛 {gb:g} گیگ {PLAN_KIND_FA[kind]}\n"
+                         f"مدت چند روز باشد؟ (بین {cfg['min_days']} "
+                         f"تا {cfg['max_days']} روز)",
+                kb([[back, ("❌ لغو", "home")]]))
+
+    def show_custom_preview(self, chat_id, user, kind, gb, days,
+                            service_id=None, reserve=False):
+        cfg = self.custom_config(kind)
+        error = self.validate_custom_volume(kind, gb, days, cfg)
+        service = None
+        if service_id:
+            service = self.db.one(
+                "SELECT * FROM services WHERE id=? AND tg_id=?",
+                (service_id, user["tg_id"]))
+            if not service or service_kind_of(service) != kind:
+                error = error or "سرویس مقصد پیدا نشد."
+            panel_id = service["panel_id"] if service else None
+            if not error and not self._custom_renew_cfg(service):
+                error = "تمدید دلخواه فعلاً در دسترس نیست."
+        else:
+            ok, cfg, panel_id = self.custom_available(kind)
+            if not ok:
+                error = error or "حجم دلخواه فعلاً در دسترس نیست."
+        if error:
+            self.db.set_state(user["tg_id"], "")
+            self.tg.send_message(
+                chat_id, f"⚠️ {esc(error)} مبلغی از شما گرفته نشد.",
+                kb([[("🛒 خرید سرویس", "buy")], [("🏠 خانه", "home")]]))
+            return
+        total, breakdown = self.custom_volume_price(
+            user, kind, gb, days, cfg)
+        pending = self.db.state_data(user).get("discount_code", "")
+        discount_note = ""
+        if pending:
+            discounted_price, err = self.apply_discount_code(
+                pending, total)
+            if not err:
+                total = round_up_price(discounted_price,
+                                       cfg["rounding"])
+                discount_note = (f"\n🎟 کد تخفیف اعمال شد: "
+                                 f"{esc(pending)}")
+            else:
+                pending = ""
+        nonce = secrets.token_hex(4)
+        self.db.set_state(user["tg_id"], "checkout", {
+            "nonce": nonce, "price": total,
+            "discount_code": pending or "",
+            "custom": {"kind": kind, "gb": gb, "days": int(days),
+                       "service_id": service_id,
+                       "reserve": bool(reserve),
+                       "panel_id": panel_id}})
+        rows = [[("👛 کیف پول", f"custom_pay:wallet:{nonce}",
+                  "primary"),
+                 ("💳 کارت‌به‌کارت", f"custom_pay:card:{nonce}")]]
+        if not reserve:
+            gateways = [(f"🌐 {self.GATEWAY_LABELS[gw]}",
+                         f"custom_pay:gateway:{nonce}:{gw}")
+                        for gw in self.active_gateways()]
+            rows += [gateways[i:i + 2]
+                     for i in range(0, len(gateways), 2)]
+        if service and not reserve:
+            rows.append([("📅 رزرو تمدید (فعال‌سازی بعد از پایان)",
+                          f"custom_reserve:{nonce}")])
+        back = (("🔙 سرویس", f"svc:{service_id}") if service
+                else ("🔙 حجم دلخواه", "custom_plan"))
+        rows.append([back, ("❌ لغو", "home")])
+        action_fa = ("رزرو تمدید" if reserve else
+                     "تمدید دلخواه" if service else "حجم دلخواه")
+        lines = [f"🎛 <b>{action_fa} {PLAN_KIND_ICON[kind]} "
+                 f"{PLAN_KIND_FA[kind]}</b>",
+                 f"حجم: {gb:g} گیگ × {fmt_toman(breakdown['per_gb'])}"
+                 f" = {fmt_toman(breakdown['gb_total'])}"]
+        if breakdown["per_day"]:
+            lines.append(
+                f"مدت: {int(days)} روز × "
+                f"{fmt_toman(breakdown['per_day'])} = "
+                f"{fmt_toman(breakdown['day_total'])}")
+        else:
+            lines.append(f"مدت: {int(days)} روز")
+        if breakdown["rounding"] > 1:
+            lines.append("قیمت نهایی به بالا گرد شده است "
+                         f"(مضرب {fmt_toman(breakdown['rounding'])}).")
+        lines.append(f"💰 مبلغ قابل پرداخت: <b>{fmt_toman(total)}</b>"
+                     f"{discount_note}")
+        lines.append(f"موجودی کیف پول: {fmt_toman(user['wallet'])}")
+        self.tg.send_message(chat_id, "\n".join(lines), kb(rows))
+
+    def checkout_custom(self, chat_id, user, method, nonce,
+                        gateway=""):
+        """Wallet/card/gateway payment for a previewed custom order.
+        Re-validates everything before any charge: a panel that went
+        broken or a type the admin just disabled never takes money."""
+        data = self.db.state_data(user)
+        spec = data.get("custom") or {}
+        if not spec or data.get("nonce") != nonce:
+            self.tg.send_message(
+                chat_id, "این سفارش منقضی شده؛ دوباره از حجم دلخواه "
+                         "شروع کنید.",
+                kb([[("🎛 حجم دلخواه", "custom_plan")],
+                    [("🏠 خانه", "home")]]))
+            return
+        kind, gb, days = spec["kind"], float(spec["gb"]), int(spec["days"])
+        service = None
+        if spec.get("service_id"):
+            service = self.db.one(
+                "SELECT * FROM services WHERE id=? AND tg_id=?",
+                (spec["service_id"], user["tg_id"]))
+            panel_id = service["panel_id"] if service else None
+            usable = bool(service) and                 service_kind_of(service) == kind and                 self._custom_renew_cfg(service)
+        else:
+            usable, _cfg, panel_id = self.custom_available(kind)
+        error = self.validate_custom_volume(kind, gb, days)
+        if not usable or error:
+            self.db.set_state(user["tg_id"], "")
+            self.tg.send_message(
+                chat_id, "⚠️ این سرویس موقتاً در دسترس نیست و مبلغی "
+                         "از شما گرفته نشد؛ کمی بعد دوباره تلاش کنید.",
+                kb([[("🛒 خرید سرویس", "buy")], [("🏠 خانه", "home")]]))
+            return
+        amount = int(data.get("price") or 0)
+        order_kind = ("reserve" if spec.get("reserve") else
+                      "renew" if service else "buy")
+        if method == "wallet":
+            return self.checkout_wallet(
+                chat_id, user, None, nonce, kind=order_kind,
+                service=service, gb=gb, days=days, amount=amount,
+                reserve_for=service["id"] if service else None,
+                panel_id=panel_id, product_kind=kind)
+        if method == "gateway":
+            if spec.get("reserve") or \
+                    gateway not in self.active_gateways():
+                self.tg.send_message(
+                    chat_id, "⚠️ این درگاه فعال نیست؛ روش دیگری "
+                             "انتخاب کنید.")
+                return
+            if data.get("discount_code") and not self.consume_code(
+                    data["discount_code"]):
+                self.tg.send_message(
+                    chat_id, "کد تخفیف دیگر معتبر نیست؛ دوباره شروع "
+                             "کنید.")
+                return
+            self.db.set_state(user["tg_id"], "")
+            order = self.create_order(
+                user["tg_id"], order_kind, amount, service=service,
+                gb=gb, days=days, panel_id=panel_id,
+                paid_via=f"gateway:{gateway}",
+                discount_code=data.get("discount_code", ""),
+                reserve_for=service["id"] if service else None,
+                product_kind=kind)
+            return self.start_gateway_payment(
+                chat_id, user, order, gateway)
+        # card-to-card
+        if not self._card_guard(chat_id, user, nonce):
+            return
+        if data.get("discount_code") and not self.consume_code(
+                data["discount_code"]):
+            self.tg.send_message(
+                chat_id, "کد تخفیف دیگر معتبر نیست؛ دوباره شروع کنید.")
+            return
+        order = self.create_order(
+            user["tg_id"], order_kind, amount, service=service,
+            gb=gb, days=days, panel_id=panel_id, paid_via="card",
+            discount_code=data.get("discount_code", ""),
+            reserve_for=service["id"] if service else None,
+            product_kind=kind)
+        return self.start_card_payment(chat_id, user, order)
 
     def start_card_payment(self, chat_id, user, order):
         card, name = self.next_card()
@@ -5732,6 +7239,12 @@ class ShopBot:
                 kb([[("💳 کیف پول", "wallet")], [("🏠 خانه", "home")]]))
             return
         plan = self.db.one("SELECT * FROM plans WHERE id=?", (plan_id,))
+        if not plan or not plan["active"] or \
+                not self.panel_healthy(plan["panel_id"]):
+            self.tg.send_message(
+                chat_id, "⚠️ این سرویس موقتاً در دسترس نیست و مبلغی "
+                         "از شما گرفته نشد؛ کمی بعد دوباره تلاش کنید.")
+            return
         price = data.get("price", self.plan_price(user, plan))
         if data.get("discount_code") and \
                 not self.consume_code(data["discount_code"]):
@@ -5759,13 +7272,29 @@ class ShopBot:
 
     def checkout_wallet(self, chat_id, user, plan_id, nonce, kind="buy",
                         service=None, gb=None, days=None, amount=None,
-                        reserve_for=None):
+                        reserve_for=None, panel_id=None,
+                        product_kind=None):
         data = self.db.state_data(user)
         if not nonce or data.get("nonce") != nonce:
             self.tg.send_message(chat_id, "این سفارش منقضی شده؛ دوباره تلاش کنید.")
             return False
         self.db.set_state(user["tg_id"], "")  # one-time: double-tap dies here
         plan = self.db.one("SELECT * FROM plans WHERE id=?", (plan_id,)) if plan_id else None
+        # Never charge for a plan whose panel is disabled/broken, or
+        # a renew/extra on such a panel — checked BEFORE deduction.
+        if kind in ("buy", "renew", "extra", "extra_time",
+                    "extra_device", "reserve"):
+            guard_panel_id = (plan["panel_id"] if plan else
+                              service["panel_id"] if service else
+                              panel_id or 1)
+            if (kind == "buy" and plan_id and
+                    (not plan or not plan["active"])) or \
+                    not self.panel_healthy(guard_panel_id):
+                self.tg.send_message(
+                    chat_id, "⚠️ این سرویس موقتاً در دسترس نیست و "
+                             "مبلغی از کیف پول شما کم نشد؛ کمی بعد "
+                             "دوباره تلاش کنید.")
+                return False
         if amount is None:
             amount = data.get("price", self.plan_price(user, plan))
         if not amount or amount <= 0:
@@ -5785,9 +7314,10 @@ class ShopBot:
         order = self.create_order(
             user["tg_id"], kind, amount, plan=plan, service=service, gb=gb,
             days=days, panel_id=(plan["panel_id"] if plan else
-                                 service["panel_id"] if service else 1),
+                                 service["panel_id"] if service else
+                                 panel_id or 1),
             paid_via="wallet", discount_code=data.get("discount_code", ""),
-            reserve_for=reserve_for)
+            reserve_for=reserve_for, product_kind=product_kind)
         self.db.run("INSERT INTO wallet_txns(tg_id,amount,reason,order_id,created_at)"
                     " VALUES(?,?,?,?,?)",
                     (user["tg_id"], -amount, "خرید از کیف پول", order["id"], now_ts()))
@@ -5795,6 +7325,7 @@ class ShopBot:
             self.consume_code(data["discount_code"])
         if kind == "reserve":
             self.db.run("UPDATE orders SET status='reserved' WHERE id=?", (order["id"],))
+            self.log_order_event(order, "paid")
             self.tg.send_message(
                 chat_id, "✅ سرویس رزرو ثبت شد و به‌محض پایان سرویس فعلی فعال می‌شود.")
             return True
@@ -5804,9 +7335,11 @@ class ShopBot:
                         (order["id"],))
             self.wallet_change(user["tg_id"], amount, "بازگشت وجه سفارش ناموفق",
                                order_id=order["id"])
+            reason = str(msg or "").replace("خطا در تحویل: ", "").strip()
             self.tg.send_message(
                 chat_id, "⚠️ تحویل سرویس ناموفق بود و مبلغ به کیف پول شما برگشت. "
-                         "مدیریت در جریان قرار گرفت.")
+                         "مدیریت در جریان قرار گرفت."
+                         + (f"\nعلت: {esc(reason[:300])}" if reason else ""))
         return ok
 
     def show_wallet(self, chat_id, user):
@@ -5913,10 +7446,12 @@ class ShopBot:
             body = (f"حجم: نامحدود ♾️\nدستگاه‌ها: {devices}\n"
                     f"زمان باقی‌مانده: {days_left}\n")
             link_label = "لینک اشتراک"
-        elif kind == "proxy":
+        elif kind in ("proxy", "dns"):
             remaining = max(0, limit - used)
+            bar = usage_bar(used, limit)
             body = (f"مصرف: {fmt_gb(used)} از {fmt_gb(limit)}\n"
-                    f"باقی‌مانده: {fmt_gb(remaining)}\n"
+                    + (f"{bar}\n" if bar else "")
+                    + f"باقی‌مانده: {fmt_gb(remaining)}\n"
                     f"زمان باقی‌مانده: {days_left}\n")
             if details.get("server"):
                 body += (f"سرور: <code>{esc(details['server'])}</code> | "
@@ -5928,12 +7463,21 @@ class ShopBot:
             if details.get("password"):
                 body += (f"رمز عبور: "
                          f"<code>{esc(details['password'])}</code>\n")
-            link_label = "لینک اتصال پروکسی"
+            if kind == "dns":
+                for line in self._dns_detail_lines(details):
+                    body += line + "\n"
+            link_label = ("لینک اشتراک DNS" if kind == "dns"
+                          else "لینک اتصال پروکسی")
         else:
+            bar = usage_bar(used, limit)
+            remaining = max(0, limit - used) if limit else 0
             body = (f"دستگاه‌ها: {devices}\n"
                     f"مصرف: {fmt_gb(used)} از "
                     f"{fmt_gb(limit) if limit else 'نامحدود'}\n"
-                    f"زمان باقی‌مانده: {days_left}\n")
+                    + (f"{bar}\n" if bar else "")
+                    + (f"باقی‌مانده: {fmt_gb(remaining)}\n"
+                       if limit else "")
+                    + f"زمان باقی‌مانده: {days_left}\n")
             link_label = "لینک اشتراک"
         text = (f"{PLAN_KIND_ICON[kind]} <b>سرویس #{service['id']} — "
                 f"{PLAN_KIND_FA[kind]}</b>\nوضعیت: {status_fa}\n"
@@ -5945,10 +7489,10 @@ class ShopBot:
         renew_label = ("🔄 خرید پلن نامحدود جدید" if kind == "unlimited"
                        else "🔄 تمدید پلن")
         rows = [[(renew_label, f"renew:{service_id}", "primary")]]
-        if kind == "metered":
-            rows.append([("➕ حجم اضافه", f"extra:{service_id}"),
-                         ("⏳ زمان اضافه", f"extra_time:{service_id}")])
-        elif kind == "proxy":
+        if kind in CUSTOM_KINDS and self._custom_renew_cfg(service):
+            rows.append([("🎛 تمدید دلخواه",
+                          f"custom_renew:{service_id}")])
+        if kind in ("metered", "proxy", "dns"):
             rows.append([("➕ حجم اضافه", f"extra:{service_id}"),
                          ("⏳ زمان اضافه", f"extra_time:{service_id}")])
         rows += [[("🖼 کارت سرویس", f"card:{service_id}"),
@@ -5977,14 +7521,31 @@ class ShopBot:
             rows.append([("📁 فایل وایرگارد", f"svc_wg:{service_id}"),
                          ("📱 دستگاه اضافه",
                           f"extra_device:{service_id}")])
+        if kind in ("metered", "unlimited", "dns"):
+            action_rows = []
+            if kind in ("metered", "dns") and \
+                    self.db.setting("customer_reset_enabled", "1") == "1":
+                action_rows.append(
+                    ("♻️ ریست مصرف", f"svc_reset:{service_id}"))
+            if self.db.setting("customer_pause_enabled", "1") == "1":
+                if (service["status"] or "active") == "disabled":
+                    action_rows.append(
+                        ("▶️ ادامه سرویس", f"svc_resume:{service_id}"))
+                else:
+                    action_rows.append(
+                        ("⏸ توقف سرویس", f"svc_pause:{service_id}"))
+            if action_rows:
+                rows.append(action_rows)
         rows.append([("🔁 انتقال سرویس", f"svc_transfer:{service_id}")])
         if kind != "proxy":
             rows.append([("🔀 تغییر لینک", f"svc_revoke:{service_id}"),
                          ("🔗 افزودن با لینک", "import_service")])
         rows.append([("🔙 سرویس", f"svc:{service_id}"),
                      ("🏠 خانه", "home")])
-        self.tg.send_message(chat_id, f"📦 سرویس #{service_id} — گزینه‌های بیشتر:",
-                             kb(rows))
+        self.tg.send_message(
+            chat_id,
+            f"{PLAN_KIND_ICON[kind]} سرویس #{service_id} — "
+            f"{PLAN_KIND_FA[kind]} — گزینه‌های بیشتر:", kb(rows))
 
     def send_service_card(self, chat_id, user, service_id):
         service = self.db.one("SELECT * FROM services WHERE id=? AND tg_id=?",
@@ -6187,6 +7748,7 @@ class ShopBot:
                     self.tg.send_photo(admin_id, file_id, caption, buttons)
                 except Exception:
                     self.notify(admin_id, caption, buttons)
+            self.log_receipt(order, user, duplicate_of)
             return
         if state == "awaiting_topup_amount":
             amount = int(digits_only(text) or 0)
@@ -6235,27 +7797,58 @@ class ShopBot:
                 f"کاربر: {tg_id} (@{esc(user['username'])})\n\n"
                 f"{esc(text[:3000])}",
                 kb([[("✉️ پاسخ", f"adm_ticket_reply:{ticket_id}")]]))
+            self.log_ticket_event(ticket_id, user,
+                                  data.get("category", ""), "opened",
+                                  text)
             return
+        if state == "awaiting_custom_gb":
+            kind = data.get("kind") or "metered"
+            service_id = data.get("service_id")
+            gb = parse_gb_input(text)
+            cfg = self.custom_config(kind)
+            if gb is None or not cfg or \
+                    not cfg["min_gb"] <= gb <= cfg["max_gb"]:
+                self.tg.send_message(
+                    chat_id,
+                    f"⚠️ حجم معتبر نیست؛ عددی بین {cfg['min_gb']:g} تا "
+                    f"{cfg['max_gb']:g} گیگ بفرستید (مثال: <code>۲٫۵</code>).",
+                    kb([[("❌ لغو", "home")]]))
+                return
+            return self.prompt_custom_days(
+                chat_id, user, kind, gb, service_id)
+        if state == "awaiting_custom_days":
+            kind = data.get("kind") or "metered"
+            gb, service_id = data.get("gb"), data.get("service_id")
+            cfg = self.custom_config(kind)
+            digits = normalize_digits(text).strip()
+            days = int(digits) if digits.isdigit() else None
+            error = self.validate_custom_volume(kind, gb, days, cfg) \
+                if days is not None else "مدت را عددی بفرستید."
+            if error:
+                hint = ("مدت‌های مجاز: " + "، ".join(
+                    str(d) for d in cfg["days_options"]) + " روز."
+                    if cfg["days_options"] else
+                    f"بین {cfg['min_days']} تا {cfg['max_days']} روز.")
+                self.tg.send_message(
+                    chat_id, f"⚠️ {esc(error)}\n{hint}",
+                    kb([[("❌ لغو", "home")]]))
+                return
+            return self.show_custom_preview(
+                chat_id, user, kind, float(gb), days, service_id)
         if state == "awaiting_custom_plan":
+            # Legacy in-flight flow (pre-3.5): "20 30" -> metered
+            # custom preview with the new pricing/guards.
             parts = normalize_digits(text).replace("٫", ".").split()
             try:
                 gb, days = float(parts[0]), int(float(parts[1]))
-                if not (0 < gb <= 1000 and 1 <= days <= 3650):
-                    raise ValueError
             except (ValueError, IndexError):
-                self.tg.send_message(chat_id, "قالب درست: <code>20 30</code>")
+                self.tg.send_message(
+                    chat_id, "قالب درست: <code>20 30</code>",
+                    kb([[("🎛 حجم دلخواه", "custom_plan")],
+                        [("❌ لغو", "home")]]))
                 return
-            price = self.custom_plan_price(user, gb, days)
-            nonce = secrets.token_hex(4)
-            self.db.set_state(tg_id, "checkout",
-                              {"nonce": nonce, "price": price,
-                               "gb": gb, "days": days})
-            self.tg.send_message(
-                chat_id, f"🧩 پلن دلخواه: {gb:g} گیگ / {days} روز\n"
-                         f"قیمت: <b>{fmt_toman(price)}</b>",
-                kb([[("👛 کیف پول", f"custom_pay:wallet:{nonce}"),
-                     ("💳 کارت‌به‌کارت", f"custom_pay:card:{nonce}")]]))
-            return
+            return self.show_custom_preview(
+                chat_id, user, "metered", gb, days)
         if state == "awaiting_wallet_transfer":
             parts = normalize_digits(text).split()
             if len(parts) != 2 or not parts[0].isdigit():
@@ -6388,6 +7981,8 @@ class ShopBot:
                 "SELECT COUNT(*) c FROM services WHERE kind='unlimited'"),
             "services_proxy": one(
                 "SELECT COUNT(*) c FROM services WHERE kind='proxy'"),
+            "services_dns": one(
+                "SELECT COUNT(*) c FROM services WHERE kind='dns'"),
             "pending": one("SELECT COUNT(*) c FROM orders WHERE "
                            "status IN ('pending_review','provision_failed')"),
             "tickets_open": one("SELECT COUNT(*) c FROM tickets WHERE status='open'"),
@@ -6600,7 +8195,8 @@ class ShopBot:
             f"{self.num(d['services'])} "
             f"(حجمی {self.num(d.get('services_metered', 0))} | "
             f"نامحدود {self.num(d.get('services_unlimited', 0))} | "
-            f"پروکسی {self.num(d.get('services_proxy', 0))})\n"
+            f"پروکسی {self.num(d.get('services_proxy', 0))} | "
+            f"DNS {self.num(d.get('services_dns', 0))})\n"
             f"🧾 سفارش امروز: {self.num(d['orders_today'])} | کل: "
             f"{self.num(d['orders'])}\n"
             f"💰 درآمد امروز: {self.money(d['revenue_today'])}\n"
@@ -6867,6 +8463,33 @@ class ShopBot:
                else "\nپیام زمان‌داری در صف نیست."),
             kb(rows))
 
+    def panel_status_lines(self):
+        """One dashboard line per panel: healthy/broken/disabled/
+        untested + last known Redox credit (stored, never a live
+        call from the dashboard)."""
+        lines = []
+        for panel in self.db.all("SELECT * FROM panels ORDER BY id"):
+            if not panel["active"]:
+                state = "⛔ غیرفعال"
+            elif panel["last_health_ok"] is None:
+                state = "❔ تست نشده"
+            elif panel["last_health_ok"]:
+                state = "✅ سالم"
+            else:
+                state = "🚨 خراب (فروش متوقف)"
+            line = (f"🖥 {esc(panel['name'])} "
+                    f"({esc(panel_drivers.panel_type_label(panel['type']))})"
+                    f": {state}")
+            credit = _row_get(panel, "last_credit_gb")
+            if credit is not None and (
+                    (panel["type"] or "").lower() == "redox" or
+                    self._cpw_is_custom_panel(panel)):
+                label = "اعتبار ردوکس" if \
+                    (panel["type"] or "").lower() == "redox" else "اعتبار"
+                line += f" | {label}: {float(credit):g} گیگ"
+            lines.append(line)
+        return lines
+
     def show_admin(self, chat_id, user):
         if not self.is_admin(user["tg_id"]):
             self.tg.send_message(chat_id, "⛔ فقط ادمین‌ها.")
@@ -6911,9 +8534,11 @@ class ShopBot:
             ]
         lines.append(f"🧾 رسید در انتظار: {self.num(d['pending'])} | "
                      f"🎫 تیکت باز: {self.num(d['tickets_open'])}")
-        if done < total:
-            lines.append(f"🚀 راه‌اندازی: {self.num(done)} از {self.num(total)} "
-                         "انجام شده — از بخش «راه‌اندازی» کاملش کنید.")
+        lines.append(f"🚀 راه‌اندازی: {self.num(done)}/{self.num(total)}"
+                     + (" 🎉 کامل است." if done == total else
+                        " — از بخش «راه‌اندازی» کاملش کنید."))
+        if not self.builder_mode:
+            lines += self.panel_status_lines()[:10]
         if alerts:
             lines.append("━━━━━━━━━━━━━━")
             lines += alerts
@@ -7143,6 +8768,8 @@ class ShopBot:
             rows.append(pager)
         rows.append([("➕ پنل جدید", "adm_panel_add"),
                      ("🩺 سلامت پنل‌ها", "adm_health")])
+        rows.append([("➕ پنل سفارشی (API دلخواه)", "adm_cpw:start"),
+                     ("📥 وارد کردن دستور JSON", "adm_cpw:import")])
         rows.append([("🔙 پنل‌ها", "adm_sec_panels"), ("🏠 داشبورد", "admin")])
         self.tg.send_message(
             chat_id,
@@ -7166,6 +8793,33 @@ class ShopBot:
         ("recipe", "دستور سفارشی", False),
         ("options", "گزینه‌ها", False),
     ]
+
+    PANEL_TYPE_ALIASES = {
+        "ردوکس": "redox", "پاسارگارد": "pasarguard",
+        "مرزبان": "marzban", "مرزنشین": "marzneshin",
+        "سنایی": "3x-ui", "هیدیفای": "hiddify",
+        "رمناویو": "remnawave", "دستی": "manual",
+        "انبار دستی": "manual", "سفارشی": "custom",
+        "ربکا": "rebecca", "گارد": "guard",
+        "3xui": "3x-ui", "xui": "x-ui", "sui": "s-ui",
+        "nxpanel": "nx-panel", "hm-panel": "hmpanel",
+    }
+
+    @classmethod
+    def normalize_panel_type(cls, raw):
+        """Canonical panel type from admin input (code or Persian
+        name, any case, zero-width/space noise) or None."""
+        text = panel_drivers.clean_secret_input(raw).lower()
+        text = text.replace("‌", " ").strip()
+        if text in panel_drivers.PANEL_TYPES:
+            return text
+        compact = re.sub(r"[\s_]+", "", text)
+        for known in panel_drivers.PANEL_TYPES:
+            if re.sub(r"[\s_\-]+", "", known) == \
+                    re.sub(r"[\s_\-]+", "", text):
+                return known
+        return cls.PANEL_TYPE_ALIASES.get(text) or \
+            cls.PANEL_TYPE_ALIASES.get(compact)
 
     def _panel_add_steps(self, fields=None):
         # Redox needs only a name + API key; its API base URL is the
@@ -7220,10 +8874,25 @@ class ShopBot:
                  f"{esc(p['type'])})",
                  f"وضعیت: {'فعال ✅' if p['active'] else 'غیرفعال ⛔'} | "
                  f"شبکه محلی (LAN): {'مجاز' if p['allow_lan'] else 'غیرمجاز'} | "
-                 f"موجودی انبار: {stock}"]
+                 f"موجودی انبار: {stock}",
+                 "سلامت اتصال: " + (
+                     "❔ هنوز تست نشده" if p["last_health_ok"] is None
+                     else "✅ برقرار" if p["last_health_ok"]
+                     else "🚨 قطع (فروش پلن‌هایش متوقف است)")]
         for field_name, label, secret in self.PANEL_FIELDS:
             value = self.panel_field_value(p, field_name)
-            shown = mask_secret(value) if secret else (value[:60] or "—")
+            if field_name == "recipe" and self._cpw_is_custom_panel(p):
+                # Never echo a raw recipe here (an old hand-pasted one
+                # might contain a secret); summarize it instead.
+                try:
+                    recipe = json.loads(value or "{}")
+                except ValueError:
+                    recipe = {}
+                auth = (recipe.get("auth") or {}).get("type", "none")
+                shown = (f"{panel_drivers.AUTH_TYPES_FA.get(auth, auth)} | "
+                         f"{len(recipe.get('endpoints') or {})} اندپوینت")
+            else:
+                shown = mask_secret(value) if secret else (value[:60] or "—")
             lines.append(f"{label}: <code>{esc(shown)}</code>")
         rows = [[("🔌 تست اتصال", f"adm_panel_test:{panel_id}"),
                  (("⛔ غیرفعال" if p["active"] else "✅ فعال"),
@@ -7231,10 +8900,81 @@ class ShopBot:
                 [(("🔒 ممنوع‌کردن LAN" if p["allow_lan"] else "🔓 اجازه LAN"),
                   f"adm_panel_lan:{panel_id}"),
                  ("📦 افزودن موجودی", f"adm_stock_add:{panel_id}")]]
-        rows.append([("✏️ ویرایش مشخصات", f"adm_panel_fields:{panel_id}")])
+        rows.append([("🔁 اتصال مجدد", f"adm_panel_reconnect:{panel_id}"),
+                     ("✏️ ویرایش مشخصات", f"adm_panel_fields:{panel_id}")])
+        if (p["type"] or "").lower() == "redox":
+            rows.append([("💰 کیف پول و سرورهای ردوکس",
+                          f"adm_panel_redox:{panel_id}")])
+        if self._cpw_is_custom_panel(p):
+            rows.append([("🧩 ویرایش با ویزارد API",
+                          f"adm_cpw:edit:{panel_id}"),
+                         ("📤 خروجی دستور JSON",
+                          f"adm_cpw:export:{panel_id}")])
+            rows.append([("📄 کپی پنل", f"adm_cpw:dup:{panel_id}"),
+                         ("⚠️ تست ساخت+حذف", f"adm_cpw:live:{panel_id}")])
         rows.append([("🗑 حذف پنل", f"adm_panel_del:{panel_id}", "danger")])
         rows.append([("🔙 پنل‌ها", "adm_panels"), ("🏠 داشبورد", "admin")])
         self.tg.send_message(chat_id, "\n".join(lines), kb(rows))
+
+    def admin_panel_redox(self, chat_id, panel_id):
+        """Redox wallet/credit/billing/price + server locations."""
+        panel = self.panel_row(panel_id)
+        if not panel or (panel["type"] or "").lower() != "redox":
+            self.tg.send_message(chat_id, "این پنل ردوکس نیست.")
+            return
+        try:
+            summary = self.driver_for(panel_id).account_summary()
+        except Exception as e:
+            self.tg.send_message(
+                chat_id, f"🚨 خواندن کیف پول ردوکس ناموفق بود:\n{esc(e)}",
+                kb([[("🔁 اتصال مجدد", f"adm_panel_reconnect:{panel_id}")],
+                    [("🔙 پنل", f"adm_panel:{panel_id}")]]))
+            return
+        if summary.get("credit_gb") is not None:
+            try:
+                self.db.run(
+                    "UPDATE panels SET last_credit_gb=? WHERE id=?",
+                    (float(summary["credit_gb"]), panel_id))
+            except Exception:
+                pass
+        if summary.get("credit_gb") is not None:
+            self.check_low_credit(panel, summary["credit_gb"])
+        mode = summary.get("billing_mode")
+        mode_fa = {"live": "به‌ازای مصرف (live)",
+                   "prepaid": "پیش‌پرداخت (prepaid)"}.get(
+                       mode, "نامشخص")
+        credit = summary.get("credit_gb")
+        price = summary.get("toman_per_gb")
+        lines = [f"💰 <b>کیف پول ردوکس — {esc(panel['name'])}</b>"]
+        if summary.get("shop_name"):
+            lines.append(f"فروشگاه: {esc(summary['shop_name'])}")
+        lines.append("اعتبار: " + (f"{credit:g} گیگ"
+                                   if credit is not None else "نامشخص"))
+        lines.append(f"حالت صورتحساب: {mode_fa}")
+        lines.append("قیمت خرید هر گیگ: " + (
+            fmt_toman(int(price)) if price is not None else "نامشخص"))
+        if summary.get("active_configs") is not None:
+            lines.append(f"کانفیگ‌های فعال: {summary['active_configs']}")
+        servers = summary.get("servers") or []
+        if servers:
+            lines.append("\n🖥 سرورها/لوکیشن‌ها:")
+            for server in servers[:30]:
+                label = (server.get("name") or server.get("location")
+                         or server.get("country") or server.get("city")
+                         or server.get("id") or "سرور")
+                extra = " | ".join(str(server[k]) for k in
+                                   ("country", "city", "status")
+                                   if server.get(k) and
+                                   str(server[k]) != str(label))
+                lines.append(f"• {esc(label)}" +
+                             (f" ({esc(extra)})" if extra else ""))
+        else:
+            lines.append("\n🖥 فهرست سرورها از API خوانده نشد.")
+        self.tg.send_message(
+            chat_id, "\n".join(lines),
+            kb([[("🔄 تازه‌سازی", f"adm_panel_redox:{panel_id}")],
+                [("🔙 پنل", f"adm_panel:{panel_id}"),
+                 ("🏠 داشبورد", "admin")]]))
 
     def admin_panel_fields(self, chat_id, panel_id, page=0):
         edit = [(f"✏️ {label}", f"adm_panel_field:{panel_id}:{field_name}")
@@ -7247,6 +8987,49 @@ class ShopBot:
         rows.append([("🔙 پنل", f"adm_panel:{panel_id}"),
                      ("🏠 داشبورد", "admin")])
         self.tg.send_message(chat_id, "✏️ کدام مشخصه ویرایش شود؟", kb(rows))
+
+    def reconnect_panel(self, panel_id):
+        """Test a panel now; on success record health and re-activate
+        a panel that was inactive because it was broken. Returns
+        (ok, Persian message)."""
+        panel = self.panel_row(panel_id)
+        if not panel:
+            return False, "پنل پیدا نشد."
+        self._drivers.pop(panel_id, None)
+        try:
+            ok, msg = self.driver_for(panel_id).test_connection()
+        except Exception as e:
+            ok, msg = False, str(e)
+        credit = getattr(self._drivers.get(panel_id),
+                         "last_credit_gb", None)
+        if credit is not None:
+            try:
+                self.db.run(
+                    "UPDATE panels SET last_credit_gb=? WHERE id=?",
+                    (float(credit), panel_id))
+            except Exception:
+                pass
+        if credit is not None and (
+                (panel["type"] or "").lower() == "redox" or
+                self._cpw_is_custom_panel(panel)):
+            self.check_low_credit(panel, credit)
+        was_ok = panel["last_health_ok"]
+        if ok and was_ok is not None and not was_ok:
+            self.log_panel_event(panel, True, msg)
+        elif not ok and was_ok:
+            self.log_panel_event(panel, False, msg)
+        was_broken_inactive = (not panel["active"]) and \
+            panel["last_health_ok"] is not None and \
+            not panel["last_health_ok"]
+        if ok and was_broken_inactive:
+            self.db.run(
+                "UPDATE panels SET last_health=?, last_health_ok=1, "
+                "active=1 WHERE id=?", (now_ts(), panel_id))
+            return True, f"اتصال برقرار شد و پنل فعال شد. {msg}"
+        self.db.run(
+            "UPDATE panels SET last_health=?, last_health_ok=? WHERE id=?",
+            (now_ts(), 1 if ok else 0, panel_id))
+        return ok, msg
 
     def update_panel_field(self, actor, panel_id, field_name, raw):
         """Validate + save one panel field. Returns (ok, message).
@@ -7262,16 +9045,36 @@ class ShopBot:
             if field_name in ("name", "type", "base_url", "username",
                               "password", "token", "api_key", "cred_ref"):
                 if field_name == "type":
-                    value = value.lower()
-                    if value not in panel_drivers.PANEL_TYPES:
+                    canonical = self.normalize_panel_type(value)
+                    if not canonical:
                         return False, ("نوع پنل معتبر نیست. یکی از این‌ها را "
                                        "بفرستید:\n" +
                                        panel_drivers.panel_type_choices_text())
-                if field_name == "base_url" and value:
-                    value = value.rstrip("/")
+                    value = canonical
+                if field_name in ("token", "api_key") and value:
                     if (panel["type"] or "").lower() == "redox":
-                        value = panel_drivers.RedoxDriver._normalize_base(value)
-                    if not ((panel["type"] or "").lower() == "redox" and
+                        value, key_error = \
+                            panel_drivers.clean_redox_api_key(value)
+                        if key_error:
+                            return False, key_error
+                    else:
+                        value = panel_drivers.clean_secret_input(
+                            value, strip_internal=True)
+                if field_name == "password" and value:
+                    value = panel_drivers.clean_secret_input(value)
+                if field_name == "username" and value:
+                    value = panel_drivers.clean_secret_input(value)
+                if field_name == "base_url":
+                    if (panel["type"] or "").lower() == "redox":
+                        # Empty/shop-domain/host-only all mean the
+                        # default Seller API base.
+                        value = panel_drivers.RedoxDriver._normalize_base(
+                            value)
+                    elif value:
+                        value = panel_drivers.normalize_panel_base_url(
+                            value)
+                    if value and not (
+                            (panel["type"] or "").lower() == "redox" and
                             value == panel_drivers.RedoxDriver.DEFAULT_BASE):
                         panel_drivers.assert_public_url(
                             value, allow_lan=bool(panel["allow_lan"]))
@@ -7279,11 +9082,12 @@ class ShopBot:
                     return False, "نام پنل نمی‌تواند خالی باشد."
                 self.db.run(f"UPDATE panels SET {field_name}=? WHERE id=?",
                             (value, panel_id))
-                if field_name == "type" and value == "redox" and \
-                        not (panel["base_url"] or ""):
+                if field_name == "type" and value == "redox":
                     self.db.run(
-                        "UPDATE panels SET base_url=? WHERE id=?",
-                        (panel_drivers.RedoxDriver.DEFAULT_BASE, panel_id))
+                        "UPDATE panels SET base_url=?, cred_ref='REDOX' "
+                        "WHERE id=?",
+                        (panel_drivers.RedoxDriver._normalize_base(
+                            panel["base_url"] or ""), panel_id))
             elif field_name == "group_ids":
                 ids = [int(x) for x in re.split(r"[,\s]+", value) if x]
                 opts["group_ids"] = ids
@@ -7309,7 +9113,8 @@ class ShopBot:
                 if not isinstance(parsed, dict):
                     return False, "JSON باید یک آبجکت باشد."
                 if field_name == "recipe" and parsed:
-                    problems = panel_drivers.validate_recipe(parsed)
+                    problems = panel_drivers.validate_recipe(
+                        parsed, require_base=False)
                     if problems:
                         return False, "دستور نامعتبر: " + "; ".join(problems)
                 self.db.run(f"UPDATE panels SET {field_name}=? WHERE id=?",
@@ -7323,6 +9128,16 @@ class ShopBot:
         self.db.audit(actor, "panel_field_change",
                       f"panel={panel_id} {field_name}" + ("" if secret
                                                           else f"={value}"[:160]))
+        # Connection-relevant edits re-test immediately (reconnect
+        # flow): fixing a key/base must not need a second hunt for
+        # the test button, and a broken-inactive panel reactivates
+        # itself once it answers again.
+        if field_name in ("type", "base_url", "username", "password",
+                          "token", "api_key", "recipe", "options",
+                          "cred_ref"):
+            ok, msg = self.reconnect_panel(panel_id)
+            return True, ("ذخیره شد. تست اتصال: " +
+                          (f"✅ {msg}" if ok else f"🚨 {msg}"))
         return True, "ذخیره شد."
 
     def delete_panel(self, actor, panel_id):
@@ -7339,6 +9154,1163 @@ class ShopBot:
         self._drivers.pop(panel_id, None)
         self.db.audit(actor, "panel_deleted", f"panel={panel_id} {panel['name']}")
         return True, "پنل حذف شد و پلن‌هایش غیرفعال شدند."
+
+    # -- custom panel wizard (پنل سفارشی / API دلخواه) -------------------
+    # Any panel API can be added from the admin panel: preset or blank
+    # -> name/base -> auth (+secret, message deleted) -> endpoints
+    # (method/path/body, key=value or JSON) -> response mapping with a
+    # redacted live sample + auto-suggested fields -> test -> save.
+    # The draft (incl. freshly typed secrets) lives encrypted in
+    # users.state_data via _wizard_enc, exactly like the panel-add
+    # flow; secrets are stored only in the panels credential columns,
+    # masked in every screen, and never audited/logged.
+    CPW_SECRET_STEPS = ("secret", "secret_user", "secret_pass")
+
+    def _cpw_new_draft(self, step="preset"):
+        return {"step": step, "panel_id": None, "ptype": "custom",
+                "name": "", "base_url": "", "allow_lan": False,
+                "preset": "", "recipe": {"version": 2, "base_url": "",
+                                         "auth": {"type": "bearer",
+                                                  "secret_ref": "TOKEN"},
+                                         "endpoints": {}, "response": {},
+                                         "units": {}},
+                "secrets": {}, "secrets_set": [], "ep": "", "map_field": "",
+                "sample": None, "suggestions": {}, "suggestion_values": {},
+                "test_ok": None, "test_msg": "", "return_step": "",
+                "warnings": []}
+
+    def _cpw_save_state(self, tg_id, draft):
+        self.db.set_state(tg_id, "adm_cpw",
+                          {"step": draft.get("step", ""),
+                           "wiz_enc": self._wizard_enc(draft)})
+
+    def _cpw_load(self, tg_id):
+        user = self.db.one("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+        if not user or user["state"] != "adm_cpw":
+            return None
+        draft = self._wizard_dec(self.db.state_data(user).get("wiz_enc"))
+        return draft or None
+
+    def _cpw_recipe(self, draft):
+        recipe = panel_drivers.normalize_recipe(draft.get("recipe") or {})
+        recipe["base_url"] = draft.get("base_url") or ""
+        recipe["allow_lan"] = bool(draft.get("allow_lan"))
+        if draft.get("preset"):
+            recipe["preset"] = draft["preset"]
+        draft["recipe"] = recipe
+        return recipe
+
+    def _cpw_credentials(self, draft):
+        creds = {"USERNAME": "", "PASSWORD": "", "TOKEN": "",
+                 "API_KEY": ""}
+        if draft.get("panel_id"):
+            panel = self.panel_row(draft["panel_id"])
+            if panel:
+                for kind, col in (("USERNAME", "username"),
+                                  ("PASSWORD", "password"),
+                                  ("TOKEN", "token"),
+                                  ("API_KEY", "api_key")):
+                    creds[kind] = panel[col] or ""
+        for kind in draft.get("secrets_set") or []:
+            creds[kind] = (draft.get("secrets") or {}).get(kind, "")
+        return creds
+
+    def _cpw_driver(self, draft):
+        recipe = self._cpw_recipe(draft)
+        cfg = panel_drivers.PanelConfig(
+            type="custom", name=draft.get("name") or "پنل سفارشی",
+            base_url=draft.get("base_url") or "", cred_ref="MAIN",
+            options={}, recipe=recipe,
+            allow_lan=bool(draft.get("allow_lan")),
+            credentials=self._cpw_credentials(draft))
+        return panel_drivers.CustomPanelDriver(cfg, transport=self.transport)
+
+    def _cpw_secret_kind(self, draft):
+        auth = (draft.get("recipe") or {}).get("auth") or {}
+        kind = auth.get("type", "none")
+        if kind == "bearer":
+            return "TOKEN"
+        if kind in ("api_key", "query"):
+            return "API_KEY"
+        return ""
+
+    def _cpw_after_auth(self, draft):
+        auth = (draft.get("recipe") or {}).get("auth") or {}
+        kind = auth.get("type", "none")
+        if kind in ("api_key", "query", "login"):
+            return "auth_detail"
+        if kind in ("bearer",):
+            return "secret"
+        if kind == "basic":
+            return "secret_user"
+        return self._cpw_section_done(draft, "endpoints")
+
+    def _cpw_section_done(self, draft, default_next):
+        if draft.get("return_step") == "summary":
+            draft["return_step"] = ""
+            return "summary"
+        return default_next
+
+    def _cpw_nav(self, draft, back_step=None, extra_rows=None):
+        rows = list(extra_rows or [])
+        nav = []
+        if back_step:
+            nav.append(("🔙 قبلی", f"adm_cpw:goto:{back_step}"))
+        nav.append(("❌ لغو", "adm_cpw:cancel"))
+        rows.append(nav)
+        return kb(rows)
+
+    def _cpw_show(self, chat_id, tg_id, draft, notice=""):
+        self._cpw_recipe(draft)
+        self._cpw_save_state(tg_id, draft)
+        step = draft.get("step") or "preset"
+        recipe = draft["recipe"]
+        auth = recipe.get("auth") or {}
+        head = "🧩 <b>پنل سفارشی (API دلخواه)</b>"
+        if draft.get("name"):
+            head += f" — {esc(draft['name'])}"
+        prefix = (notice + "\n\n") if notice else ""
+        send = lambda text, markup: self.tg.send_message(
+            chat_id, prefix + text, markup)
+
+        if step == "preset":
+            rows = []
+            items = [(preset["label"], f"adm_cpw:preset:{key}")
+                     for key, preset in panel_drivers.CUSTOM_PRESETS.items()]
+            rows += [items[i:i + 2] for i in range(0, len(items), 2)]
+            rows.append([("🛠 از صفر (دستی)", "adm_cpw:preset:blank"),
+                         ("📥 وارد کردن دستور JSON", "adm_cpw:goto:import")])
+            send(f"{head}\nهر API از هر پنلی را همین‌جا اضافه کنید؛ "
+                 "بدون فایل و بدون کدنویسی. اول قالب شروع را انتخاب "
+                 "کنید (بعداً همه‌چیز قابل ویرایش است):",
+                 self._cpw_nav(draft, extra_rows=rows))
+            return
+        if step == "import":
+            send(f"{head}\nدستور JSON پنل را بچسبانید یا فایل .json آن را "
+                 "بفرستید. کلید/رمز داخل فایل ذخیره نمی‌شود؛ در قدم "
+                 "بعد داخل ربات واردش می‌کنید.",
+                 self._cpw_nav(draft, "preset"))
+            return
+        if step == "name":
+            rows = []
+            if draft.get("name"):
+                rows.append([(f"✅ همین نام: {draft['name'][:30]}",
+                              "adm_cpw:keep")])
+            send(f"{head}\nنام پنل را بفرستید (مثلاً: پنل فروش من):",
+                 self._cpw_nav(draft, "preset", rows))
+            return
+        if step == "base":
+            rows = []
+            if draft.get("base_url"):
+                rows.append([("✅ همین آدرس", "adm_cpw:keep")])
+            send(f"{head}\nآدرس پایه API پنل را بفرستید، مثال:\n"
+                 f"<code>https://panel.example.com</code>\n"
+                 f"بدون https هم می‌شود؛ خودم کاملش می‌کنم."
+                 + (f"\nفعلی: <code>{esc(draft['base_url'])}</code>"
+                    if draft.get("base_url") else ""),
+                 self._cpw_nav(draft, "name", rows))
+            return
+        if step == "lan_warn":
+            send(f"{head}\n⚠️ این آدرس به شبکه محلی/داخلی اشاره می‌کند:\n"
+                 f"<code>{esc(draft.get('base_url'))}</code>\n"
+                 "برای امنیت، آدرس‌های داخلی به‌صورت پیش‌فرض مسدودند. "
+                 "فقط اگر پنل واقعاً روی LAN خودتان است اجازه بدهید.",
+                 kb([[("🔓 اجازه LAN برای این پنل", "adm_cpw:lan:1")],
+                     [("✏️ آدرس دیگر", "adm_cpw:goto:base"),
+                      ("❌ لغو", "adm_cpw:cancel")]]))
+            return
+        if step == "auth":
+            rows = []
+            items = []
+            for kind, label in panel_drivers.AUTH_TYPES_FA.items():
+                mark = "✅ " if auth.get("type") == kind else ""
+                items.append((mark + label, f"adm_cpw:auth:{kind}"))
+            rows += [items[i:i + 2] for i in range(0, len(items), 2)]
+            send(f"{head}\nپنل چطور احراز هویت می‌کند؟ (از مستندات API "
+                 "پنلتان؛ اگر کلید API دارید معمولاً Bearer یا هدر است)",
+                 self._cpw_nav(draft, "base", rows))
+            return
+        if step == "auth_detail":
+            kind = auth.get("type")
+            if kind == "api_key":
+                text = ("نام هدر کلید API را بفرستید، مثال: "
+                        "<code>X-API-Key</code>\n"
+                        f"فعلی: <code>{esc(auth.get('header', 'X-API-Key'))}</code>")
+            elif kind == "query":
+                text = ("نام پارامتر کلید در آدرس را بفرستید، مثال: "
+                        "<code>api_key</code> (یعنی ?api_key=...)\n"
+                        f"فعلی: <code>{esc(auth.get('param', 'api_key'))}</code>")
+            else:
+                text = ("مسیر لاگین پنل را بفرستید، مثال: "
+                        "<code>/api/login</code>\n"
+                        f"فعلی: <code>{esc(auth.get('path', '/api/login'))}</code>")
+            rows = [[("✅ همین مقدار", "adm_cpw:keep")]]
+            send(f"{head}\n{text}", self._cpw_nav(draft, "auth", rows))
+            return
+        if step == "auth_detail2":
+            send(f"{head}\nتوکن در پاسخ لاگین کجاست؟ مسیر JSON را "
+                 "بفرستید، مثال: <code>data.token</code>\n"
+                 f"فعلی: <code>{esc(auth.get('token_path', 'data.token'))}</code>",
+                 self._cpw_nav(draft, "auth_detail",
+                               [[("✅ همین مقدار", "adm_cpw:keep")]]))
+            return
+        if step in self.CPW_SECRET_STEPS:
+            creds = self._cpw_credentials(draft)
+            if step == "secret_user":
+                label, current = "نام کاربری پنل", creds["USERNAME"]
+            elif step == "secret_pass":
+                label, current = "رمز عبور پنل", creds["PASSWORD"]
+            else:
+                kind = self._cpw_secret_kind(draft)
+                label = ("توکن Bearer" if kind == "TOKEN"
+                         else "کلید API")
+                current = creds.get(kind, "")
+            rows = []
+            if draft.get("panel_id") and current:
+                rows.append([("✅ بدون تغییر بماند", "adm_cpw:keep")])
+            send(f"{head}\n{label} را بفرستید.\n"
+                 f"🔒 پیام شما بلافاصله بعد از خواندن حذف می‌شود؛ مقدار "
+                 f"ماسک‌شده ذخیره می‌شود و هیچ‌جا نمایش داده نمی‌شود."
+                 + (f"\nفعلی: {mask_secret(current)}" if current else ""),
+                 self._cpw_nav(draft, "auth", rows))
+            return
+        if step == "endpoints":
+            endpoints = recipe.get("endpoints") or {}
+            lines = [head, "اندپوینت‌ها را یکی‌یکی بررسی کنید؛ فقط "
+                     "«ساخت کانفیگ» اجباری است، بقیه قابل رد کردن‌اند:"]
+            rows = []
+            for action, label, required, _m, _p in \
+                    panel_drivers.ENDPOINT_ACTIONS:
+                spec = endpoints.get(action) or (
+                    endpoints.get("modify") if action == "renew" else None)
+                if spec:
+                    lines.append(
+                        f"✅ {label}: <code>{esc(spec.get('method', 'GET'))} "
+                        f"{esc(spec.get('path', ''))}</code>")
+                    btn = f"✅ {label}"
+                else:
+                    lines.append(f"⏭ {label}: تعریف نشده"
+                                 + (" (اجباری!)" if required else ""))
+                    btn = f"➕ {label}"
+                rows.append([(btn, f"adm_cpw:ep:{action}")])
+            rows.append([("➡️ ادامه: نگاشت پاسخ", "adm_cpw:endpoints_done")])
+            send("\n".join(lines), self._cpw_nav(draft, "auth", rows))
+            return
+        if step == "endpoint":
+            action = draft.get("ep") or "create"
+            label = panel_drivers.ENDPOINT_LABELS_FA.get(action, action)
+            spec = (recipe.get("endpoints") or {}).get(action) or {}
+            body = spec.get("body")
+            body_lines = panel_drivers.body_to_kv(body) \
+                if isinstance(body, dict) else \
+                ([str(body)] if body else [])
+            lines = [head, f"🔌 <b>{label}</b>",
+                     f"روش: <code>{esc(spec.get('method', 'GET'))}</code> | "
+                     f"مسیر: <code>{esc(spec.get('path', '—'))}</code>"]
+            if body_lines:
+                lines.append("بدنه:\n<code>" +
+                             esc("\n".join(body_lines)) + "</code>")
+            else:
+                lines.append("بدنه: ندارد")
+            lines.append("جای‌نگهدارها: <code>{username} {id} {label} "
+                         "{gb} {days} {note} {devices} "
+                         "{data_limit_bytes} {expire_ts}</code>")
+            methods = [(("✅ " if spec.get("method", "GET") == m else "") + m,
+                        f"adm_cpw:ep_method:{m}")
+                       for m in ("GET", "POST", "PUT", "DELETE")]
+            rows = [methods[:2], methods[2:],
+                    [("✏️ مسیر", "adm_cpw:ep_path_edit"),
+                     ("✏️ بدنه (کلید=مقدار)", "adm_cpw:ep_body_kv")],
+                    [("✏️ بدنه JSON", "adm_cpw:ep_body_json"),
+                     ("🧹 بدون بدنه", "adm_cpw:ep_body_none")],
+                    [("♻️ بدنه پیش‌فرض", "adm_cpw:ep_body_preset"),
+                     ("✅ تأیید و بعدی", "adm_cpw:ep_ok")]]
+            if action != "create":
+                rows.append([("⏭ رد کردن این اندپوینت", "adm_cpw:ep_skip")])
+            send("\n".join(lines), self._cpw_nav(draft, "endpoints", rows))
+            return
+        if step == "ep_path":
+            action = draft.get("ep") or "create"
+            spec = (recipe.get("endpoints") or {}).get(action) or {}
+            send(f"{head}\nمسیر «{panel_drivers.ENDPOINT_LABELS_FA.get(action, action)}» "
+                 f"را بفرستید، مثال:\n<code>/api/users/{{username}}</code>\n"
+                 f"فعلی: <code>{esc(spec.get('path', ''))}</code>",
+                 self._cpw_nav(draft, "endpoint"))
+            return
+        if step in ("ep_body_kv", "ep_body_json"):
+            action = draft.get("ep") or "create"
+            spec = (recipe.get("endpoints") or {}).get(action) or {}
+            if step == "ep_body_kv":
+                current = "\n".join(panel_drivers.body_to_kv(
+                    spec.get("body"))) if isinstance(
+                        spec.get("body"), dict) else ""
+                text = ("بدنه را خط‌به‌خط «کلید=مقدار» بفرستید؛ خودم "
+                        "JSON می‌سازم. مثال:\n<code>username={username}\n"
+                        "data_limit={data_limit_bytes}\n"
+                        "expire={expire_ts}\nnote={note}</code>\n"
+                        "عدد و true/false خودکار شناخته می‌شوند؛ "
+                        "کلید نقطه‌دار یعنی تودرتو (limits.gb={gb}).")
+            else:
+                current = json.dumps(spec.get("body"), ensure_ascii=False) \
+                    if spec.get("body") is not None else ""
+                text = ("بدنه JSON را بفرستید، مثال:\n<code>{\"username\": "
+                        "\"{username}\", \"data_limit\": "
+                        "\"{data_limit_bytes}\"}</code>")
+            if current:
+                text += f"\nفعلی:\n<code>{esc(current)}</code>"
+            send(f"{head}\n{text}\nبرای بدون بدنه: -",
+                 self._cpw_nav(draft, "endpoint"))
+            return
+        if step == "mapping":
+            response = recipe.get("response") or {}
+            units = recipe.get("units") or {}
+            lines = [head, "نگاشت پاسخ: هر فیلد در پاسخ JSON پنل "
+                     "کجاست؟ (مسیر نقطه‌ای، مثال <code>data.0.link</code>)"]
+            rows = [[("🧪 گرفتن نمونه از پنل", "adm_cpw:map_sample")]]
+            if draft.get("sample") is not None:
+                rows.append([("✨ پر کردن خودکار از نمونه",
+                              "adm_cpw:map_autofill")])
+            for field_name, label in panel_drivers.RESPONSE_FIELDS:
+                path = response.get(field_name) or "—"
+                unit = ""
+                if field_name in ("used_traffic", "data_limit", "balance"):
+                    unit = " (" + panel_drivers.UNIT_LABELS_FA.get(
+                        units.get(field_name, "auto"), "خودکار") + ")"
+                lines.append(f"• {label}: <code>{esc(path)}</code>{unit}")
+                rows.append([(f"✏️ {label}", f"adm_cpw:map:{field_name}")])
+            if draft.get("sample") is not None:
+                lines.append("\n📄 نمونه پاسخ (اسرار ماسک شده):\n<code>" +
+                             esc(panel_drivers.sample_preview_text(
+                                 draft["sample"], limit=1200)) + "</code>")
+            rows.append([("➡️ ادامه: تست اتصال", "adm_cpw:mapping_done")])
+            send("\n".join(lines), self._cpw_nav(draft, "endpoints", rows))
+            return
+        if step == "map_field":
+            field_name = draft.get("map_field") or "subscription_url"
+            label = panel_drivers.RESPONSE_LABELS_FA.get(field_name,
+                                                         field_name)
+            response = recipe.get("response") or {}
+            units = recipe.get("units") or {}
+            lines = [head, f"فیلد «{label}» در پاسخ کجاست؟",
+                     f"فعلی: <code>{esc(response.get(field_name) or '—')}</code>"]
+            rows = []
+            for idx, path in enumerate(
+                    (draft.get("suggestions") or {}).get(field_name) or []):
+                value = (draft.get("suggestion_values") or {}).get(
+                    field_name, {}).get(path)
+                shown = f" = {value}" if value is not None else ""
+                rows.append([(f"💡 {path}{shown}"[:60],
+                              f"adm_cpw:map_pick:{idx}")])
+            if not rows:
+                lines.append("پیشنهادی ندارم؛ اول از صفحه نگاشت «گرفتن "
+                             "نمونه از پنل» را بزنید یا مسیر را دستی "
+                             "بنویسید.")
+            rows.append([("✏️ نوشتن دستی مسیر", "adm_cpw:map_manual"),
+                         ("🧹 پاک کردن", "adm_cpw:map_clear")])
+            if field_name in ("used_traffic", "data_limit", "balance"):
+                current_unit = units.get(field_name, "auto")
+                unit_btns = [
+                    (("✅ " if current_unit == unit else "") +
+                     panel_drivers.UNIT_LABELS_FA[unit],
+                     f"adm_cpw:unit:{unit}")
+                    for unit in ("bytes", "mb", "gb", "auto")]
+                rows += [unit_btns[:2], unit_btns[2:]]
+                lines.append("واحد این فیلد در پاسخ پنل چیست؟")
+            send("\n".join(lines), self._cpw_nav(draft, "mapping", rows))
+            return
+        if step == "map_text":
+            field_name = draft.get("map_field") or "subscription_url"
+            label = panel_drivers.RESPONSE_LABELS_FA.get(field_name,
+                                                         field_name)
+            send(f"{head}\nمسیر JSON فیلد «{label}» را بفرستید، مثال: "
+                 f"<code>data.subscription_url</code> یا "
+                 f"<code>data.0.link</code>\nبرای پاک کردن: -",
+                 self._cpw_nav(draft, "map_field"))
+            return
+        if step == "unit_confirm":
+            field_name = draft.get("map_field") or "used_traffic"
+            label = panel_drivers.RESPONSE_LABELS_FA.get(field_name,
+                                                         field_name)
+            path = (recipe.get("response") or {}).get(field_name, "")
+            value = (draft.get("suggestion_values") or {}).get(
+                field_name, {}).get(path)
+            detected = panel_drivers.guess_unit(path, value)
+            lines = [head,
+                     f"واحد «{label}» را تأیید کنید. مقدار نمونه: "
+                     f"<code>{esc(value)}</code> در مسیر "
+                     f"<code>{esc(path)}</code>",
+                     f"حدس خودکار: {panel_drivers.UNIT_LABELS_FA[detected]}"]
+            rows = []
+            for unit in ("bytes", "kb", "mb", "gb", "auto"):
+                converted = panel_drivers.convert_to_bytes(
+                    value, unit, path) / GB
+                mark = "💡 " if unit == detected else ""
+                rows.append([(f"{mark}{panel_drivers.UNIT_LABELS_FA[unit]}"
+                              f" (= {converted:g} گیگ)",
+                              f"adm_cpw:unit:{unit}")])
+            send("\n".join(lines), self._cpw_nav(draft, "mapping", rows))
+            return
+        if step == "test":
+            lines = [head, "🧪 تست اتصال فقط اندپوینت تست/موجودی را "
+                     "صدا می‌زند و چیزی نمی‌سازد."]
+            if draft.get("test_msg"):
+                lines.append(("✅ " if draft.get("test_ok") else "🚨 ") +
+                             esc(draft["test_msg"]))
+            rows = [[("🧪 تست اتصال", "adm_cpw:test_run")],
+                    [("⚠️ تست ساخت+حذف کانفیگ", "adm_cpw:live_test")],
+                    [("➡️ ادامه: خلاصه و ذخیره", "adm_cpw:goto:summary")],
+                    [("✏️ اندپوینت‌ها", "adm_cpw:goto:endpoints"),
+                     ("✏️ نگاشت پاسخ", "adm_cpw:goto:mapping")]]
+            send("\n".join(lines), self._cpw_nav(draft, "mapping", rows))
+            return
+        if step == "live_confirm":
+            send(f"{head}\n⚠️ این تست یک کانفیگ واقعی ۱ گیگ/۱ روزه روی "
+                 "پنل می‌سازد و بعد حذفش می‌کند؛ ممکن است از اعتبار "
+                 "پنل کم شود. ادامه می‌دهید؟",
+                 kb([[("⚠️ بله، بساز و حذف کن", "adm_cpw:live_confirm")],
+                     [("🔙 برگشت", "adm_cpw:goto:test"),
+                      ("❌ لغو", "adm_cpw:cancel")]]))
+            return
+        # summary (default)
+        draft["step"] = "summary"
+        self._cpw_save_state(tg_id, draft)
+        endpoints = recipe.get("endpoints") or {}
+        response = recipe.get("response") or {}
+        creds = self._cpw_credentials(draft)
+        secret_kind = self._cpw_secret_kind(draft)
+        secret_shown = mask_secret(creds.get(secret_kind, "")) \
+            if secret_kind else (
+                mask_secret(creds["PASSWORD"])
+                if auth.get("type") in ("basic", "login") else "—")
+        lines = [head, "📋 <b>خلاصه پنل</b>",
+                 f"نام: {esc(draft.get('name') or '—')}",
+                 f"آدرس: <code>{esc(draft.get('base_url') or '—')}</code>"
+                 + (" (LAN مجاز)" if draft.get("allow_lan") else ""),
+                 f"احراز هویت: {panel_drivers.AUTH_TYPES_FA.get(auth.get('type'), auth.get('type'))}"
+                 f" | راز: {secret_shown}",
+                 "اندپوینت‌ها: " + ("، ".join(
+                     panel_drivers.ENDPOINT_LABELS_FA.get(a, a)
+                     for a in endpoints) or "—"),
+                 "نگاشت: " + ("، ".join(
+                     f"{panel_drivers.RESPONSE_LABELS_FA.get(k, k)}="
+                     f"{v}" for k, v in response.items() if v) or "—")]
+        if draft.get("warnings"):
+            lines += ["⚠️ " + esc(w) for w in draft["warnings"]]
+        if draft.get("test_msg"):
+            lines.append("آخرین تست: " +
+                         ("✅ " if draft.get("test_ok") else "🚨 ") +
+                         esc(draft["test_msg"]))
+        problems = panel_drivers.validate_recipe(recipe)
+        if problems:
+            lines.append("⚠️ هنوز کامل نیست: " + "؛ ".join(problems))
+        rows = [[("💾 ذخیره پنل", "adm_cpw:save", "success")],
+                [("✏️ نام/آدرس", "adm_cpw:goto:name"),
+                 ("✏️ احراز هویت/راز", "adm_cpw:goto:auth")],
+                [("✏️ اندپوینت‌ها", "adm_cpw:goto:endpoints"),
+                 ("✏️ نگاشت پاسخ", "adm_cpw:goto:mapping")],
+                [("🧪 تست اتصال", "adm_cpw:test_run")]]
+        send("\n".join(lines), self._cpw_nav(draft, "test", rows))
+
+    def _cpw_start(self, chat_id, tg_id, draft, notice=""):
+        self._cpw_show(chat_id, tg_id, draft, notice)
+
+    def _cpw_edit_draft(self, panel):
+        recipe = panel_drivers.normalize_recipe(
+            json.loads(panel["recipe"] or "{}"))
+        if not recipe.get("base_url"):
+            recipe["base_url"] = panel["base_url"] or ""
+        draft = self._cpw_new_draft("summary")
+        draft.update({"panel_id": panel["id"], "ptype": panel["type"],
+                      "name": panel["name"],
+                      "base_url": panel["base_url"] or
+                      recipe.get("base_url") or "",
+                      "allow_lan": bool(panel["allow_lan"]),
+                      "preset": recipe.get("preset", ""),
+                      "recipe": recipe,
+                      "test_ok": bool(panel["last_health_ok"])
+                      if panel["last_health_ok"] is not None else None})
+        return draft
+
+    def _cpw_is_custom_panel(self, panel):
+        return panel and (panel["type"] or "").lower() in (
+            {"custom"} | panel_drivers.RECIPE_PANEL_TYPES)
+
+    def _cpw_run_test(self, draft):
+        try:
+            ok, msg = self._cpw_driver(draft).test_connection()
+        except Exception as e:
+            ok, msg = False, str(e)
+        draft["test_ok"], draft["test_msg"] = ok, msg
+        return ok, msg
+
+    def _cpw_save(self, chat_id, tg_id, draft):
+        recipe = self._cpw_recipe(draft)
+        problems = panel_drivers.validate_recipe(recipe)
+        if problems:
+            draft["step"] = "summary"
+            return self._cpw_show(
+                chat_id, tg_id, draft,
+                "⚠️ ذخیره نشد: " + "؛ ".join(problems))
+        try:
+            panel_drivers.assert_public_url(
+                draft["base_url"], allow_lan=bool(draft.get("allow_lan")))
+        except panel_drivers.PanelError as e:
+            draft["step"] = "base"
+            return self._cpw_show(chat_id, tg_id, draft, f"⚠️ {esc(e)}")
+        creds = self._cpw_credentials(draft)
+        keep = {"bearer": ("TOKEN",), "api_key": ("API_KEY",),
+                "query": ("API_KEY",),
+                "basic": ("USERNAME", "PASSWORD"),
+                "login": ("USERNAME", "PASSWORD"),
+                "none": ()}.get(
+                    (recipe.get("auth") or {}).get("type", "none"), ())
+        creds = {kind: (value if kind in keep else "")
+                 for kind, value in creds.items()}
+        recipe_json = json.dumps(recipe, ensure_ascii=False)
+        if draft.get("panel_id"):
+            panel_id = draft["panel_id"]
+            self.db.run(
+                "UPDATE panels SET name=?, base_url=?, recipe=?, "
+                "username=?, password=?, token=?, api_key=?, allow_lan=? "
+                "WHERE id=?",
+                (draft["name"], draft["base_url"], recipe_json,
+                 creds["USERNAME"], creds["PASSWORD"], creds["TOKEN"],
+                 creds["API_KEY"], 1 if draft.get("allow_lan") else 0,
+                 panel_id))
+            action = "panel_custom_edit"
+        else:
+            cur = self.db.run(
+                "INSERT INTO panels(name,type,base_url,cred_ref,options,"
+                "recipe,username,password,token,api_key,allow_lan,active,"
+                "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (draft["name"], "custom", draft["base_url"], "MAIN", "{}",
+                 recipe_json, creds["USERNAME"], creds["PASSWORD"],
+                 creds["TOKEN"], creds["API_KEY"],
+                 1 if draft.get("allow_lan") else 0, 0, now_ts()))
+            panel_id = cur.lastrowid
+            action = "panel_custom_add"
+        self._drivers.pop(panel_id, None)
+        self.db.audit(tg_id, action,
+                      f"panel={panel_id} preset={draft.get('preset', '')}")
+        # Final test decides activation, exactly like built-in panels:
+        # a broken panel stays inactive/blocked until a test passes.
+        panel = self.panel_row(panel_id)
+        was_active = bool(panel["active"]) if panel else False
+        try:
+            ok, msg = self.driver_for(panel_id).test_connection()
+        except Exception as e:
+            ok, msg = False, str(e)
+        credit = getattr(self._drivers.get(panel_id), "last_credit_gb",
+                         None)
+        if credit is not None:
+            try:
+                self.db.run("UPDATE panels SET last_credit_gb=? WHERE id=?",
+                            (float(credit), panel_id))
+            except Exception:
+                pass
+        active = 1 if ok else (1 if was_active and draft.get("panel_id")
+                               else 0)
+        self.db.run(
+            "UPDATE panels SET last_health=?, last_health_ok=?, active=? "
+            "WHERE id=?", (now_ts(), 1 if ok else 0, active, panel_id))
+        self.db.set_state(tg_id, "")
+        if ok:
+            self.tg.send_message(
+                chat_id, "✅ پنل سفارشی ذخیره و فعال شد. تست اتصال: "
+                f"✅ {esc(msg)}\nحالا می‌توانید برایش پلن بسازید یا در "
+                "حجم دلخواه انتخابش کنید.")
+        else:
+            self.tg.send_message(
+                chat_id, "⚠️ پنل ذخیره شد ولی اتصال برقرار نشد و فروش "
+                f"پلن‌هایش متوقف است:\n🚨 {esc(msg)}\nاز «🧩 ویرایش با "
+                "ویزارد API» اصلاحش کنید؛ با اولین تست موفق خودکار "
+                "فعال می‌شود.")
+        return self.admin_panel_detail(chat_id, panel_id)
+
+    def _cpw_callback(self, chat_id, user, action, parts):
+        tg_id = user["tg_id"]
+        verb = parts[1] if len(parts) > 1 else ""
+        arg = parts[2] if len(parts) > 2 else ""
+        # Entry points (no draft needed).
+        if verb == "start":
+            return self._cpw_start(chat_id, tg_id, self._cpw_new_draft())
+        if verb == "import":
+            return self._cpw_start(chat_id, tg_id,
+                                   self._cpw_new_draft("import"))
+        if verb in ("edit", "export", "dup", "live", "live_confirm"):
+            panel = self.panel_row(int(arg)) if arg.isdigit() else None
+            if not self._cpw_is_custom_panel(panel):
+                self.tg.send_message(chat_id, "این پنل سفارشی نیست.")
+                return self.admin_panels(chat_id)
+            if verb == "edit":
+                return self._cpw_start(chat_id, tg_id,
+                                       self._cpw_edit_draft(panel))
+            if verb == "export":
+                exported = panel_drivers.export_recipe(
+                    json.loads(panel["recipe"] or "{}"),
+                    name=panel["name"], base_url=panel["base_url"] or "")
+                self.tg.send_document_bytes(
+                    chat_id, f"custom-panel-{panel['id']}.json",
+                    json.dumps(exported, ensure_ascii=False,
+                               indent=2).encode(),
+                    caption="📤 دستور پنل سفارشی (بدون هیچ کلید/رمزی؛ "
+                            "برای وارد کردن در ربات دیگر از «📥 وارد "
+                            "کردن دستور JSON» استفاده کنید).")
+                self.db.audit(tg_id, "panel_custom_export",
+                              f"panel={panel['id']}")
+                return
+            if verb == "dup":
+                cur = self.db.run(
+                    "INSERT INTO panels(name,type,base_url,cred_ref,"
+                    "options,recipe,username,password,token,api_key,"
+                    "allow_lan,active,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (panel["name"] + " (کپی)", panel["type"],
+                     panel["base_url"], panel["cred_ref"] or "MAIN",
+                     panel["options"] or "{}", panel["recipe"] or "{}",
+                     panel["username"] or "", panel["password"] or "",
+                     panel["token"] or "", panel["api_key"] or "",
+                     panel["allow_lan"], 0, now_ts()))
+                new_id = cur.lastrowid
+                self.db.audit(tg_id, "panel_custom_duplicate",
+                              f"panel={panel['id']} new={new_id}")
+                ok, msg = self.reconnect_panel(new_id)
+                self.tg.send_message(
+                    chat_id, "📄 کپی پنل ساخته شد (با همان مشخصات و "
+                    "رازها). تست اتصال: " +
+                    (f"✅ {esc(msg)}" if ok else
+                     f"🚨 {esc(msg)} — فعلاً غیرفعال است."))
+                return self.admin_panel_detail(chat_id, new_id)
+            if verb == "live":
+                self.tg.send_message(
+                    chat_id,
+                    "⚠️ تست ساخت+حذف یک کانفیگ واقعی ۱ گیگ/۱ روزه روی "
+                    "پنل می‌سازد و بعد حذفش می‌کند؛ ممکن است از اعتبار "
+                    "پنل کم شود. ادامه می‌دهید؟",
+                    kb([[("⚠️ بله، بساز و حذف کن",
+                          f"adm_cpw:live_confirm:{panel['id']}")],
+                        [("🔙 پنل", f"adm_panel:{panel['id']}")]]))
+                return
+            # live_confirm for a saved panel
+            try:
+                _ok, msg = self.driver_for(panel["id"]).create_delete_test()
+                self.tg.send_message(chat_id, f"✅ {esc(msg)}",
+                                     kb([[("🔙 پنل",
+                                           f"adm_panel:{panel['id']}")]]))
+            except Exception as e:
+                self.tg.send_message(
+                    chat_id, f"🚨 تست ساخت+حذف ناموفق بود:\n{esc(e)}",
+                    kb([[("🔙 پنل", f"adm_panel:{panel['id']}")]]))
+            return
+        draft = self._cpw_load(tg_id)
+        if draft is None:
+            self.tg.send_message(
+                chat_id, "این ویزارد منقضی شده است؛ دوباره شروع کنید.",
+                kb([[("➕ پنل سفارشی (API دلخواه)", "adm_cpw:start")],
+                    [("🖥 پنل‌ها", "adm_panels")]]))
+            return
+        recipe = self._cpw_recipe(draft)
+        notice = ""
+        if verb == "cancel":
+            self.db.set_state(tg_id, "")
+            self.tg.send_message(chat_id, "ویزارد پنل سفارشی لغو شد؛ "
+                                 "چیزی ذخیره نشد.")
+            return self.admin_panels(chat_id)
+        elif verb == "goto":
+            if draft.get("step") == "summary" and arg in (
+                    "name", "auth", "endpoints", "mapping"):
+                # Section edit from the summary returns there when
+                # the section finishes (edit-in-place).
+                draft["return_step"] = "summary"
+            draft["step"] = arg or "summary"
+        elif verb == "preset":
+            if arg == "blank":
+                draft["preset"] = ""
+                draft["recipe"] = {
+                    "version": 2, "base_url": "",
+                    "auth": {"type": "bearer", "secret_ref": "TOKEN"},
+                    "endpoints": {"create": {
+                        "method": "POST", "path": "/api/users",
+                        "body": dict(panel_drivers
+                                     .DEFAULT_ENDPOINT_BODIES["create"])}},
+                    "response": {}, "units": {}}
+            else:
+                preset = panel_drivers.CUSTOM_PRESETS.get(arg)
+                if not preset:
+                    return self._cpw_show(chat_id, tg_id, draft)
+                draft["preset"] = arg
+                draft["recipe"] = panel_drivers.preset_recipe(arg)
+                if not draft.get("name"):
+                    draft["name"] = preset["label"]
+                notice = "ℹ️ " + preset["note"]
+            draft["step"] = "name"
+        elif verb == "keep":
+            step = draft.get("step")
+            if step == "name" and not draft.get("name"):
+                notice = "⚠️ اول نام پنل را بفرستید."
+            elif step == "base" and not draft.get("base_url"):
+                notice = "⚠️ اول آدرس پنل را بفرستید."
+            elif step == "name":
+                draft["step"] = self._cpw_section_done(draft, "base")
+            elif step == "base":
+                draft["step"] = self._cpw_section_done(draft, "auth")
+            elif step == "auth_detail":
+                auth = recipe.get("auth") or {}
+                draft["step"] = "auth_detail2" \
+                    if auth.get("type") == "login" else "secret"
+            elif step == "auth_detail2":
+                draft["step"] = "secret_user"
+            elif step in self.CPW_SECRET_STEPS:
+                if step == "secret_user":
+                    draft["step"] = "secret_pass"
+                else:
+                    draft["step"] = self._cpw_section_done(
+                        draft, "endpoints")
+        elif verb == "lan":
+            draft["allow_lan"] = arg == "1"
+            draft["step"] = self._cpw_section_done(draft, "auth")
+            notice = "🔓 اجازه LAN برای این پنل فعال شد."
+        elif verb == "auth":
+            if arg not in panel_drivers.AUTH_TYPES_FA:
+                return self._cpw_show(chat_id, tg_id, draft)
+            auth = {"type": arg}
+            if arg == "bearer":
+                auth["secret_ref"] = "TOKEN"
+            elif arg == "api_key":
+                auth.update({"header": "X-API-Key",
+                             "secret_ref": "API_KEY"})
+            elif arg == "query":
+                auth.update({"param": "api_key", "secret_ref": "API_KEY"})
+            elif arg == "login":
+                auth.update({"path": "/api/login",
+                             "token_path": "data.token"})
+            recipe["auth"] = auth
+            draft["recipe"] = recipe
+            draft["step"] = self._cpw_after_auth(draft)
+        elif verb == "ep":
+            action = arg
+            endpoints = recipe.setdefault("endpoints", {})
+            if action not in endpoints:
+                defaults = {a: (m, p) for a, _l, _r, m, p in
+                            panel_drivers.ENDPOINT_ACTIONS}
+                method, path = defaults.get(action, ("GET", "/api/users"))
+                spec = {"method": method, "path": path}
+                if action in panel_drivers.DEFAULT_ENDPOINT_BODIES:
+                    spec["body"] = dict(
+                        panel_drivers.DEFAULT_ENDPOINT_BODIES[action])
+                endpoints[action] = spec
+                draft["recipe"] = recipe
+            draft["ep"] = action
+            draft["step"] = "endpoint"
+        elif verb == "ep_method":
+            spec = (recipe.get("endpoints") or {}).get(draft.get("ep"))
+            if spec is not None and arg in ("GET", "POST", "PUT",
+                                            "PATCH", "DELETE"):
+                spec["method"] = arg
+                draft["recipe"] = recipe
+            draft["step"] = "endpoint"
+        elif verb == "ep_path_edit":
+            draft["step"] = "ep_path"
+        elif verb == "ep_body_kv":
+            draft["step"] = "ep_body_kv"
+        elif verb == "ep_body_json":
+            draft["step"] = "ep_body_json"
+        elif verb == "ep_body_none":
+            spec = (recipe.get("endpoints") or {}).get(draft.get("ep"))
+            if spec is not None:
+                spec.pop("body", None)
+                draft["recipe"] = recipe
+            draft["step"] = "endpoint"
+        elif verb == "ep_body_preset":
+            spec = (recipe.get("endpoints") or {}).get(draft.get("ep"))
+            if spec is not None:
+                body = panel_drivers.DEFAULT_ENDPOINT_BODIES.get(
+                    draft.get("ep"))
+                if body:
+                    spec["body"] = dict(body)
+                else:
+                    spec.pop("body", None)
+                draft["recipe"] = recipe
+            draft["step"] = "endpoint"
+        elif verb in ("ep_ok", "ep_skip"):
+            action = draft.get("ep") or "create"
+            if verb == "ep_skip" and action != "create":
+                (recipe.get("endpoints") or {}).pop(action, None)
+                if action == "renew":
+                    (recipe.get("endpoints") or {}).pop("modify", None)
+                draft["recipe"] = recipe
+            order = [a for a, *_ in panel_drivers.ENDPOINT_ACTIONS]
+            idx = order.index(action) if action in order else -1
+            if draft.get("return_step") == "summary" or \
+                    idx + 1 >= len(order):
+                draft["step"] = "endpoints"
+            else:
+                draft["ep"] = order[idx + 1]
+                # Materialize the next endpoint with its default so
+                # the guided flow shows something confirmable; the
+                # admin can still skip it.
+                endpoints = recipe.setdefault("endpoints", {})
+                if draft["ep"] not in endpoints:
+                    defaults = {a: (m, p) for a, _l, _r, m, p in
+                                panel_drivers.ENDPOINT_ACTIONS}
+                    method, path = defaults[draft["ep"]]
+                    spec = {"method": method, "path": path}
+                    if draft["ep"] in panel_drivers.DEFAULT_ENDPOINT_BODIES:
+                        spec["body"] = dict(panel_drivers
+                                            .DEFAULT_ENDPOINT_BODIES[
+                                                draft["ep"]])
+                    endpoints[draft["ep"]] = spec
+                    draft["recipe"] = recipe
+                draft["step"] = "endpoint"
+        elif verb == "endpoints_done":
+            if "create" not in (recipe.get("endpoints") or {}):
+                notice = "⚠️ اندپوینت ساخت کانفیگ اجباری است."
+                draft["step"] = "endpoints"
+            else:
+                draft["step"] = self._cpw_section_done(draft, "mapping")
+        elif verb == "map":
+            draft["map_field"] = arg
+            draft["step"] = "map_field"
+        elif verb == "map_manual":
+            draft["step"] = "map_text"
+        elif verb == "map_clear":
+            (recipe.get("response") or {}).pop(draft.get("map_field"), None)
+            draft["recipe"] = recipe
+            draft["step"] = "mapping"
+        elif verb == "map_pick":
+            field_name = draft.get("map_field") or ""
+            paths = (draft.get("suggestions") or {}).get(field_name) or []
+            if arg.isdigit() and int(arg) < len(paths):
+                path = paths[int(arg)]
+                recipe.setdefault("response", {})[field_name] = path
+                draft["recipe"] = recipe
+                value = (draft.get("suggestion_values") or {}).get(
+                    field_name, {}).get(path)
+                if field_name in ("used_traffic", "data_limit",
+                                  "balance") and \
+                        panel_drivers.parse_number(value) is not None:
+                    draft["step"] = "unit_confirm"
+                else:
+                    draft["step"] = "mapping"
+            else:
+                draft["step"] = "map_field"
+        elif verb == "unit":
+            field_name = draft.get("map_field") or ""
+            if arg in panel_drivers.UNIT_LABELS_FA and field_name:
+                recipe.setdefault("units", {})[field_name] = arg
+                draft["recipe"] = recipe
+            draft["step"] = "mapping"
+        elif verb == "map_sample":
+            notice = self._cpw_take_sample(draft)
+            draft["step"] = "mapping"
+        elif verb == "map_autofill":
+            filled = []
+            for field_name, paths in (draft.get("suggestions")
+                                      or {}).items():
+                response = recipe.setdefault("response", {})
+                if paths and not response.get(field_name):
+                    response[field_name] = paths[0]
+                    filled.append(panel_drivers.RESPONSE_LABELS_FA.get(
+                        field_name, field_name))
+                    if field_name in ("used_traffic", "data_limit",
+                                      "balance"):
+                        value = (draft.get("suggestion_values") or {}) \
+                            .get(field_name, {}).get(paths[0])
+                        recipe.setdefault("units", {})[field_name] = \
+                            panel_drivers.guess_unit(paths[0], value)
+            draft["recipe"] = recipe
+            notice = ("✨ پر شد: " + "، ".join(filled)) if filled else \
+                "چیزی برای پر کردن خودکار پیدا نشد."
+            draft["step"] = "mapping"
+        elif verb == "mapping_done":
+            draft["step"] = self._cpw_section_done(draft, "test")
+        elif verb == "test_run":
+            ok, msg = self._cpw_run_test(draft)
+            notice = ("✅ تست اتصال موفق: " if ok else
+                      "🚨 تست اتصال ناموفق: ") + esc(msg)
+            if draft.get("step") not in ("test", "summary"):
+                draft["step"] = "test"
+        elif verb == "live_test":
+            draft["step"] = "live_confirm"
+        elif verb == "live_confirm":
+            try:
+                _ok, msg = self._cpw_driver(draft).create_delete_test()
+                draft["test_ok"], draft["test_msg"] = True, msg
+                notice = "✅ " + esc(msg)
+            except Exception as e:
+                draft["test_ok"], draft["test_msg"] = False, str(e)
+                notice = "🚨 تست ساخت+حذف ناموفق بود: " + esc(e)
+            draft["step"] = "test"
+        elif verb == "save":
+            return self._cpw_save(chat_id, tg_id, draft)
+        else:
+            draft["step"] = draft.get("step") or "summary"
+        return self._cpw_show(chat_id, tg_id, draft, notice)
+
+    def _cpw_take_sample(self, draft):
+        """Call a read-only endpoint, store the redacted sample +
+        field suggestions. Returns a Persian notice."""
+        try:
+            driver = self._cpw_driver(draft)
+        except Exception as e:
+            return f"⚠️ نمونه گرفته نشد: {esc(e)}"
+        last_error = ""
+        for action in ("balance", "test", "list", "get"):
+            if not driver.has_endpoint(action):
+                continue
+            try:
+                status, resp = driver.sample_response(action)
+            except Exception as e:
+                last_error = str(e)
+                continue
+            if 200 <= status < 300 and isinstance(resp, (dict, list)):
+                suggestions = panel_drivers.suggest_response_fields(resp)
+                values = {}
+                for field_name, paths in suggestions.items():
+                    values[field_name] = {}
+                    for path in paths:
+                        value = panel_drivers.json_path(resp, path)
+                        if isinstance(value, (int, float, str)) and \
+                                not isinstance(value, bool):
+                            values[field_name][path] = "••••" if \
+                                field_name == "subscription_url" else \
+                                panel_drivers.redact_text(
+                                    str(value)[:60],
+                                    driver._secret_values())
+                draft["suggestions"] = suggestions
+                draft["suggestion_values"] = values
+                draft["sample"] = panel_drivers.redact_sample(
+                    resp, driver._secret_values())
+                label = panel_drivers.ENDPOINT_LABELS_FA.get(action, action)
+                return (f"📄 نمونه از «{label}» گرفته شد؛ برای هر فیلد "
+                        "پیشنهادها را ببینید یا «پر کردن خودکار» را "
+                        "بزنید.")
+            last_error = driver._fail_text("گرفتن نمونه", status, resp)
+        return "⚠️ نمونه گرفته نشد: " + esc(
+            last_error or "اندپوینت خواندنی (تست/موجودی/فهرست) تعریف "
+            "نشده است.")
+
+    def _download_telegram_file(self, file_id, max_bytes=262144):
+        info = self.tg.get_file(file_id)
+        file_path = (info or {}).get("file_path", "")
+        url = (f"https://api.telegram.org/file/bot{self.tg.token}/"
+               f"{file_path}")
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("فایل دستور بیش از حد بزرگ است (سقف ۲۵۶KB).")
+        return data
+
+    def _cpw_handle_text(self, chat_id, user, text, data, msg=None):
+        tg_id = user["tg_id"]
+        draft = self._cpw_load(tg_id)
+        if draft is None:
+            self.db.set_state(tg_id, "")
+            return self.admin_panels(chat_id)
+        step = draft.get("step") or ""
+        recipe = self._cpw_recipe(draft)
+        value = (text or "").strip()
+        notice = ""
+        if step == "import":
+            raw = value
+            document = (msg or {}).get("document") or {}
+            if document.get("file_id"):
+                try:
+                    raw = self._download_telegram_file(
+                        document["file_id"]).decode("utf-8", "replace")
+                except Exception as e:
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        f"⚠️ دریافت فایل ناموفق بود: {esc(e)}")
+            try:
+                imported, warnings = panel_drivers.parse_recipe_import(raw)
+            except panel_drivers.PanelError as e:
+                return self._cpw_show(chat_id, tg_id, draft,
+                                      f"⚠️ {esc(e)}")
+            draft["recipe"] = imported
+            draft["preset"] = imported.get("preset", "")
+            draft["warnings"] = warnings
+            if imported.get("name"):
+                draft["name"] = str(imported["name"])[:60]
+            if imported.get("base_url") and \
+                    "example.com" not in str(imported["base_url"]):
+                draft["base_url"] = panel_drivers.normalize_panel_base_url(
+                    imported["base_url"])
+            draft["allow_lan"] = bool(imported.get("allow_lan"))
+            draft["step"] = "name"
+            notice = "📥 دستور وارد شد؛ نام و آدرس را تأیید کنید و بعد " \
+                     "کلید/رمز را داخل ربات بدهید."
+            if warnings:
+                notice += "\n⚠️ " + "\n⚠️ ".join(warnings)
+            return self._cpw_show(chat_id, tg_id, draft, notice)
+        if step == "name":
+            if not value or len(value) > 60:
+                return self._cpw_show(chat_id, tg_id, draft,
+                                      "⚠️ نام پنل را بفرستید (حداکثر ۶۰ حرف).")
+            draft["name"] = value
+            draft["step"] = self._cpw_section_done(draft, "base")
+        elif step == "base":
+            base = panel_drivers.normalize_panel_base_url(value)
+            if not base:
+                return self._cpw_show(chat_id, tg_id, draft,
+                                      "⚠️ آدرس پنل را بفرستید.")
+            draft["base_url"] = base
+            try:
+                panel_drivers.assert_public_url(
+                    base, allow_lan=bool(draft.get("allow_lan")))
+            except panel_drivers.PanelError as e:
+                try:
+                    panel_drivers.assert_public_url(base, allow_lan=True)
+                    draft["step"] = "lan_warn"  # private but well-formed
+                    return self._cpw_show(chat_id, tg_id, draft)
+                except panel_drivers.PanelError:
+                    return self._cpw_show(chat_id, tg_id, draft,
+                                          f"⚠️ {esc(e)}")
+            draft["step"] = self._cpw_section_done(draft, "auth")
+        elif step == "auth_detail":
+            auth = recipe.get("auth") or {}
+            kind = auth.get("type")
+            if kind == "api_key":
+                if not re.fullmatch(r"[A-Za-z0-9\-_]+", value):
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        "⚠️ نام هدر معتبر نیست؛ مثال: X-API-Key")
+                auth["header"] = value
+                draft["step"] = "secret"
+            elif kind == "query":
+                if not re.fullmatch(r"[A-Za-z0-9_\-]+", value):
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        "⚠️ نام پارامتر معتبر نیست؛ مثال: api_key")
+                auth["param"] = value
+                draft["step"] = "secret"
+            else:  # login path
+                if not value.startswith("/"):
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        "⚠️ مسیر لاگین باید با / شروع شود؛ مثال: /api/login")
+                auth["path"] = value
+                draft["step"] = "auth_detail2"
+            recipe["auth"] = auth
+            draft["recipe"] = recipe
+        elif step == "auth_detail2":
+            if not re.fullmatch(r"[A-Za-z0-9_.\[\]$]+", value):
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ مسیر توکن معتبر نیست؛ مثال: data.token")
+            auth = recipe.get("auth") or {}
+            auth["token_path"] = value
+            recipe["auth"] = auth
+            draft["recipe"] = recipe
+            draft["step"] = "secret_user"
+        elif step in self.CPW_SECRET_STEPS:
+            if step == "secret_user":
+                kind = "USERNAME"
+                cleaned = panel_drivers.clean_secret_input(value)
+            elif step == "secret_pass":
+                kind = "PASSWORD"
+                cleaned = panel_drivers.clean_secret_input(value)
+            else:
+                kind = self._cpw_secret_kind(draft)
+                cleaned = panel_drivers.clean_secret_input(
+                    value, strip_internal=True)
+            if value == "-" and draft.get("panel_id"):
+                pass  # keep existing
+            elif not cleaned and step != "secret_pass":
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ مقدار خالی است؛ دوباره بفرستید.")
+            else:
+                draft.setdefault("secrets", {})[kind] = \
+                    "" if value == "-" else cleaned
+                if kind not in draft.setdefault("secrets_set", []):
+                    draft["secrets_set"].append(kind)
+            if step == "secret_user":
+                draft["step"] = "secret_pass"
+            else:
+                draft["step"] = self._cpw_section_done(draft, "endpoints")
+        elif step == "ep_path":
+            action = draft.get("ep") or "create"
+            if not (value.startswith("/") or value.startswith("http")):
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ مسیر باید با / شروع شود؛ مثال: /api/users/{username}")
+            unknown = panel_drivers._placeholders_in(value) - \
+                panel_drivers.RECIPE_PLACEHOLDERS
+            if unknown:
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ جای‌نگهدار ناشناخته: " + "، ".join(
+                        "{%s}" % n for n in sorted(unknown)) +
+                    "\nمجازها: {username} {id} {label} {gb} {days} "
+                    "{note} {devices}")
+            spec = (recipe.get("endpoints") or {}).setdefault(
+                action, {"method": "GET", "path": value})
+            spec["path"] = value
+            draft["recipe"] = recipe
+            draft["step"] = "endpoint"
+        elif step in ("ep_body_kv", "ep_body_json"):
+            action = draft.get("ep") or "create"
+            spec = (recipe.get("endpoints") or {}).setdefault(
+                action, {"method": "POST", "path": "/api/users"})
+            if value == "-":
+                spec.pop("body", None)
+            elif step == "ep_body_kv":
+                body, error = panel_drivers.parse_kv_body(text)
+                if error:
+                    return self._cpw_show(chat_id, tg_id, draft,
+                                          f"⚠️ {esc(error)}")
+                spec["body"] = body
+            else:
+                try:
+                    body = json.loads(value)
+                except ValueError:
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        "⚠️ JSON بدنه معتبر نیست؛ دوباره بفرستید.")
+                if not isinstance(body, (dict, list, str)):
+                    return self._cpw_show(
+                        chat_id, tg_id, draft,
+                        "⚠️ بدنه باید آبجکت JSON باشد.")
+                spec["body"] = body
+            unknown = panel_drivers._placeholders_in(spec.get("body")) - \
+                panel_drivers.RECIPE_PLACEHOLDERS
+            if unknown:
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ جای‌نگهدار ناشناخته در بدنه: " + "، ".join(
+                        "{%s}" % n for n in sorted(unknown)))
+            draft["recipe"] = recipe
+            draft["step"] = "endpoint"
+        elif step == "map_text":
+            field_name = draft.get("map_field") or ""
+            if value == "-":
+                (recipe.get("response") or {}).pop(field_name, None)
+                draft["recipe"] = recipe
+                draft["step"] = "mapping"
+            elif not re.fullmatch(r"[A-Za-z0-9_.\[\]$]+", value):
+                return self._cpw_show(
+                    chat_id, tg_id, draft,
+                    "⚠️ مسیر معتبر نیست؛ مثال: data.subscription_url")
+            else:
+                recipe.setdefault("response", {})[field_name] = value
+                draft["recipe"] = recipe
+                sample_value = panel_drivers.json_path(
+                    draft.get("sample"), value) \
+                    if draft.get("sample") is not None else None
+                if field_name in ("used_traffic", "data_limit",
+                                  "balance") and \
+                        panel_drivers.parse_number(sample_value) \
+                        is not None:
+                    draft.setdefault("suggestion_values", {}) \
+                        .setdefault(field_name, {})[value] = sample_value
+                    draft["step"] = "unit_confirm"
+                else:
+                    draft["step"] = "mapping"
+        else:
+            notice = "از دکمه‌های همین صفحه ادامه بدهید."
+        return self._cpw_show(chat_id, tg_id, draft, notice)
 
     def admin_settings(self, chat_id, page=0):
         # Group index screen: short labels, strict 2-per-row; the
@@ -7360,7 +10332,8 @@ class ShopBot:
         for key, (key_label, key_group, kind) in SETTING_DEFS.items():
             if key_group != group:
                 continue
-            value = self.db.setting(key)
+            value = self.db.setting(
+                key, DEFAULT_SETTINGS.get(key, ""))
             if kind == "secret":
                 items.append((f"{key_label}: {mask_secret(value)}",
                               f"adm_setting:{key}"))
@@ -7374,6 +10347,8 @@ class ShopBot:
                 shown = value[:16] + ("…" if len(value) > 16 else "")
                 items.append((f"{key_label}: {shown or '—'}",
                               f"adm_setting:{key}"))
+        if group == "notifications":
+            items.insert(0, ("🔔 گروه لاگ مدیریت", "adm_loggroup"))
         if group == "payment":
             items.append(("💳 کارت‌ها", "adm_cards"))
         if group == "media":
@@ -7393,8 +10368,78 @@ class ShopBot:
         rows.append([("🔙 تنظیمات", "adm_settings"),
                      ("🏠 داشبورد", "admin")])
         note = ("\nℹ️ درگاه آنلاین به دامنه HTTPS نیاز دارد."
-                if group == "payment" else "")
+                if group == "payment" else
+                "\n🎛 حجم دلخواه: برای هر نوع (حجمی/پروکسی/DNS) قیمت "
+                "هر گیگ را بگذارید و «فعال»ش کنید؛ روزهای مجاز خالی "
+                "= مشتری خودش روز وارد می‌کند (بین حداقل/حداکثر)؛ "
+                "شماره پنل ۰ = خودکار (پروکسی/DNS فقط ردوکس)."
+                if group == "sales" else
+                "\n🔔 گروه لاگ خصوصی: رسید، سفارش، بکاپ و هشدارها "
+                "در یک گروه خصوصی فقط برای ادمین‌ها. از «گروه لاگ "
+                "مدیریت» تنظیمش کنید؛ گروه باید خصوصی بماند و فایل "
+                "بکاپ حساس است."
+                if group == "notifications" else "")
         self.tg.send_message(chat_id, f"🛠 مدیریت ← ⚙️ تنظیمات ← {label}{note}", kb(rows))
+
+    LOG_DEST_FA = {"dm": "پیام خصوصی ادمین‌ها", "group": "فقط گروه لاگ",
+                   "both": "گروه لاگ + پیام خصوصی"}
+
+    def admin_log_group(self, chat_id, note=""):
+        group_id = self.log_group_id()
+        title = self.db.setting("log_group_title", "")
+        enabled = self.db.setting("log_group_enabled", "1") == "1"
+        destination = self.db.setting("log_backup_destination", "both")
+        lines = ["🛠 مدیریت ← ⚙️ تنظیمات ← 🔔 <b>گروه لاگ مدیریت</b>"]
+        if note:
+            lines.append(note)
+        if group_id:
+            lines.append(
+                f"گروه فعلی: <code>{group_id}</code>"
+                + (f" ({esc(title)})" if title else "")
+                + (" ✅ فعال" if enabled else " ⛔ غیرفعال"))
+        else:
+            lines.append("گروه لاگی تنظیم نشده است.")
+        lines += [
+            "",
+            "📘 <b>راه‌اندازی:</b>",
+            "۱) یک گروه <b>خصوصی</b> بسازید و فقط ادمین‌ها را عضو کنید.",
+            "۲) این ربات را به گروه اضافه کنید.",
+            "۳) داخل گروه دستور <code>/setlog</code> را بفرستید؛ "
+            "ربات خودش گروه را ثبت و پیام تست ارسال می‌کند.",
+            "یا آیدی عددی گروه را با دکمه زیر دستی وارد کنید؛ "
+            "قبل از ذخیره، ارسال تست انجام می‌شود.",
+            "",
+            "⚠️ گروه حتماً خصوصی بماند: رسیدها، سفارش‌ها و به‌خصوص "
+            "<b>فایل بکاپ دیتابیس حساس</b> است. لینک اشتراک مشتری، "
+            "رمز پروکسی و شماره کامل کارت هیچ‌وقت در گروه نمی‌آید.",
+            "ربات در گروه‌ها ساکت است؛ فقط دستور /setlog از ادمین و "
+            "دکمه‌های تأیید/رد رسید (فقط ادمین) کار می‌کند.",
+            f"🗄 مقصد بکاپ: {self.LOG_DEST_FA.get(destination, destination)}"
+            f" | هشدار اعتبار ردوکس زیر "
+            f"{esc(self.db.setting('log_low_credit_gb', '10'))} گیگ"
+            f" | خلاصه انقضا: {esc(self.db.setting('log_expiry_summary_days', '3'))} روز",
+        ]
+        rows = [[("✏️ واردکردن آیدی گروه", "adm_loggroup_id")]]
+        if group_id:
+            rows[0].append(("🧪 تست ارسال", "adm_loggroup_test"))
+            rows.append([("🗄 بکاپ الان", "adm_loggroup_backup"),
+                         ("🗑 حذف گروه لاگ", "adm_loggroup_remove")])
+        rows.append([
+            (f"{'✅' if enabled else '⛔'} اعلان گروه لاگ",
+             "adm_log_toggle:log_group_enabled"),
+            ("🗄 مقصد بکاپ", "adm_log_dest")])
+        toggles = []
+        for cat, label in LOG_CATEGORIES:
+            on = self.db.setting(f"log_notify_{cat}", "1") == "1"
+            toggles.append((f"{'✅' if on else '⛔'} {label}",
+                            f"adm_log_toggle:log_notify_{cat}"))
+        rows += [toggles[i:i + 2] for i in range(0, len(toggles), 2)]
+        rows.append([("💰 آستانه اعتبار", "adm_setting:log_low_credit_gb"),
+                     ("⏰ روزهای خلاصه انقضا",
+                      "adm_setting:log_expiry_summary_days")])
+        rows.append([("🔙 اعلان و لاگ", "adm_settings_group:notifications"),
+                     ("🏠 داشبورد", "admin")])
+        self.tg.send_message(chat_id, "\n".join(lines), kb(rows))
 
     def admin_admins(self, chat_id):
         owner = self.owner_id()
@@ -7511,11 +10556,15 @@ class ShopBot:
             state == "adm_panel_field" and
             data.get("field") in ("password", "token", "api_key")) or (
             state == "adm_panel_add_step" and
-            data.get("step") in ("password", "token", "api_key"))
+            data.get("step") in ("password", "token", "api_key")) or (
+            state == "adm_cpw" and
+            data.get("step") in self.CPW_SECRET_STEPS)
         if secret_state and msg and msg.get("message_id"):
             delete = getattr(self.tg, "delete_message", None)
             if delete:
                 delete(chat_id, msg["message_id"])
+        if state == "adm_cpw":
+            return self._cpw_handle_text(chat_id, user, text, data, msg)
         if state != "adm_panel_add_step":
             self.db.set_state(tg_id, "")
         if state == "adm_add_user":
@@ -7594,13 +10643,10 @@ class ShopBot:
             #   panel_id | price_usd | sort
             # Typed: name | kind | gb-or-devices | days | price |
             #   category | panel_id | price_usd | sort
-            # kind: metered/حجمی, unlimited/نامحدود, proxy/پروکسی
+            # kind: metered/حجمی, unlimited/نامحدود, proxy/پروکسی,
+            #   dns (Redox only, like proxy format)
             parts = [p.strip() for p in normalize_digits(text).split("|")]
-            kind_alias = {"metered": "metered", "حجمی": "metered",
-                          "unlimited": "unlimited",
-                          "نامحدود": "unlimited", "proxy": "proxy",
-                          "پروکسی": "proxy",
-                          "پروکسی تلگرام": "proxy"}
+            kind_alias = PLAN_KIND_ALIASES
             try:
                 name = parts[0]
                 if len(parts) > 1 and parts[1].lower() in kind_alias:
@@ -7611,6 +10657,9 @@ class ShopBot:
                     panel_id = int(parts[6]) if len(parts) > 6 and parts[6] else 1
                     price_usd = float(parts[7]) if len(parts) > 7 and parts[7] else None
                     sort = int(parts[8]) if len(parts) > 8 and parts[8] else 0
+                    proto = PLAN_PROTO_ALIASES.get(
+                        parts[9].lower()) if len(parts) > 9 and parts[9] \
+                        else "both"
                 else:
                     kind = "metered"
                     amount = float(parts[1])
@@ -7619,14 +10668,27 @@ class ShopBot:
                     panel_id = int(parts[5]) if len(parts) > 5 and parts[5] else 1
                     price_usd = float(parts[6]) if len(parts) > 6 and parts[6] else None
                     sort = int(parts[7]) if len(parts) > 7 and parts[7] else 0
+                    # Optional trailing Redox protocol:
+                    # ... | ترتیب | xray|wireguard|openvpn|both
+                    proto = PLAN_PROTO_ALIASES.get(
+                        parts[8].lower()) if len(parts) > 8 and parts[8] \
+                        else "both"
+                    if len(parts) > 8 and parts[8] and proto is None:
+                        raise ValueError(
+                            "پروتکل پلن: both یا xray یا wireguard یا "
+                            "openvpn")
                 devices = int(amount) if kind == "unlimited" else 1
                 gb = 0 if kind == "unlimited" else amount
                 if not name or len(name) > 40 or len(category) > 40 or \
                         not self.db.one("SELECT 1 FROM panels WHERE id=?",
                                         (panel_id,)):
                     raise ValueError("نام/دسته/پنل معتبر نیست.")
+                if proto is None:
+                    raise ValueError(
+                        "پروتکل پلن: both یا xray یا wireguard یا openvpn")
                 error = self.validate_plan_values(
-                    kind, gb, days, price, devices, panel_id, price_usd)
+                    kind, gb, days, price, devices, panel_id, price_usd,
+                    proto=proto)
                 if error:
                     raise ValueError(error)
             except (ValueError, IndexError) as e:
@@ -7634,41 +10696,48 @@ class ShopBot:
                     chat_id,
                     (f"⚠️ {esc(e)}\n" if str(e) else "") +
                     "قالب پلن حجمی: نام | گیگ | روز | قیمت | دسته | "
-                    "شماره پنل | قیمت دلاری | ترتیب\n"
+                    "شماره پنل | قیمت دلاری | ترتیب | پروتکل ردوکس "
+                    "(both/xray/wireguard/openvpn، اختیاری)\n"
                     "قالب نامحدود: نام | unlimited | تعداد دستگاه | "
                     "روز | قیمت | دسته | شماره پنل ردوکس\n"
                     "قالب پروکسی: نام | proxy | گیگ | روز | قیمت | "
+                    "دسته | شماره پنل ردوکس\n"
+                    "قالب DNS: نام | dns | گیگ | روز | قیمت | "
                     "دسته | شماره پنل ردوکس")
                 return
             self.db.run(
                 "INSERT INTO plans(name,gb,days,price,category,panel_id,"
-                "price_usd,sort,kind,devices) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "price_usd,sort,kind,devices,proto) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (name, gb, days, price, category, panel_id, price_usd,
-                 sort, kind, devices))
+                 sort, kind, devices, proto))
             self.db.audit(tg_id, "plan_add", f"{name} kind={kind}")
             return self.admin_plans(chat_id)
         if state == "adm_plan_edit":
             plan_id, field_name = data["plan_id"], data["field"]
             if field_name not in ("name", "gb", "days", "price",
                                   "price_usd", "category", "panel_id",
-                                  "sort", "kind", "devices"):
+                                  "sort", "kind", "devices", "proto"):
                 return self.admin_plans(chat_id)
             plan = self.db.one("SELECT * FROM plans WHERE id=?",
                                (plan_id,))
             if not plan:
                 return self.admin_plans(chat_id)
             value = normalize_digits(text.strip())
-            kind_alias = {"metered": "metered", "حجمی": "metered",
-                          "unlimited": "unlimited",
-                          "نامحدود": "unlimited", "proxy": "proxy",
-                          "پروکسی": "proxy",
-                          "پروکسی تلگرام": "proxy"}
+            kind_alias = PLAN_KIND_ALIASES
             try:
                 if field_name == "kind":
                     value = kind_alias.get(value.lower())
                     if not value:
                         raise ValueError(
-                            "نوع پلن: metered یا unlimited یا proxy")
+                            "نوع پلن: metered یا unlimited یا proxy "
+                            "یا dns")
+                elif field_name == "proto":
+                    value = PLAN_PROTO_ALIASES.get(value.lower())
+                    if not value:
+                        raise ValueError(
+                            "پروتکل پلن: both (همه) یا xray یا "
+                            "wireguard یا openvpn")
                 elif field_name in ("gb", "price_usd"):
                     value = float(value) if value not in ("", "-") else None
                 elif field_name in ("days", "price", "panel_id",
@@ -7687,7 +10756,8 @@ class ShopBot:
                     merged.get("price") or 0,
                     merged.get("devices") or 1,
                     merged.get("panel_id") or 1,
-                    merged.get("price_usd"))
+                    merged.get("price_usd"),
+                    proto=merged.get("proto") or "both")
                 if error:
                     raise ValueError(error)
                 if field_name == "panel_id" and not self.db.one(
@@ -7712,14 +10782,54 @@ class ShopBot:
                 dict(data.get("fields") or {})
             steps = self._panel_add_steps(fields)
             step = data.get("step") or steps[0]
-            if step == "type" and text.strip().lower() not in \
-                    panel_drivers.PANEL_TYPES:
-                self.tg.send_message(
-                    chat_id, "⚠️ نوع پنل معتبر نیست. یکی از این‌ها را "
-                    "بفرستید:\n" + panel_drivers.panel_type_choices_text(),
-                    kb([[("❌ لغو", "adm_panels")]]))
-                return
-            fields[step] = text.strip()
+            value = text.strip()
+            if step == "type":
+                canonical = self.normalize_panel_type(value)
+                if not canonical:
+                    self.tg.send_message(
+                        chat_id, "⚠️ نوع پنل معتبر نیست. یکی از این‌ها را "
+                        "بفرستید:\n" +
+                        panel_drivers.panel_type_choices_text(),
+                        kb([[("❌ لغو", "adm_panels")]]))
+                    return
+                value = canonical
+                if canonical == "custom" or canonical in \
+                        panel_drivers.RECIPE_PANEL_TYPES:
+                    # Custom/recipe panels go through the guided API
+                    # wizard (preset, auth, endpoints, mapping, test)
+                    # instead of fifteen raw fields + pasted JSON.
+                    draft = self._cpw_new_draft("name")
+                    preset_key = canonical if canonical in \
+                        panel_drivers.CUSTOM_PRESETS else "generic-rest"
+                    draft["preset"] = preset_key
+                    draft["recipe"] = panel_drivers.preset_recipe(
+                        preset_key)
+                    if fields.get("name") and fields["name"] != "-":
+                        draft["name"] = fields["name"]
+                    return self._cpw_start(
+                        chat_id, tg_id, draft,
+                        "🧩 برای پنل سفارشی، ویزارد API را قدم‌به‌قدم "
+                        "با هم کامل می‌کنیم.")
+            elif step in ("token", "api_key") and value != "-":
+                if (fields.get("type") or "").lower() == "redox":
+                    value, key_error = \
+                        panel_drivers.clean_redox_api_key(value)
+                    if key_error:
+                        self.tg.send_message(
+                            chat_id, f"⚠️ {esc(key_error)}\n" +
+                            self._panel_add_prompt(fields, step),
+                            kb([[("❌ لغو", "adm_panels")]]))
+                        return
+                else:
+                    value = panel_drivers.clean_secret_input(
+                        value, strip_internal=True)
+            elif step == "password" and value != "-":
+                value = panel_drivers.clean_secret_input(value)
+            elif step == "base_url" and value != "-":
+                value = panel_drivers.normalize_panel_base_url(value)
+            elif step == "username":
+                value = panel_drivers.clean_secret_input(value)
+            fields[step] = value
             steps = self._panel_add_steps(fields)  # type may shorten flow
             if step not in steps:  # e.g. re-asked base_url after an error
                 steps = steps + [step]
@@ -7817,13 +10927,13 @@ class ShopBot:
                 base_url = ""
             cur = self.db.run(
                 "INSERT INTO panels(name,type,base_url,cred_ref,options,recipe,"
-                "username,password,token,api_key,allow_lan,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "username,password,token,api_key,allow_lan,active,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (clean("name") or "پنل جدید", ptype, base_url,
                  "REDOX" if ptype == "redox" else "MAIN",
                  json.dumps(opts), json.dumps(recipe), clean("username"),
                  clean("password"), clean("token"), clean("api_key"),
-                 allow_lan, now_ts()))
+                 allow_lan, 0, now_ts()))
             panel_id = cur.lastrowid
             self._drivers.pop(panel_id, None)
             self.db.audit(tg_id, "panel_add", f"panel={panel_id} {ptype}")
@@ -7831,11 +10941,26 @@ class ShopBot:
                 ok, msg_text = self.driver_for(panel_id).test_connection()
             except Exception as e:
                 ok, msg_text = False, str(e)
-            self.db.run("UPDATE panels SET last_health=?, last_health_ok=? WHERE id=?",
-                        (now_ts(), 1 if ok else 0, panel_id))
-            self.tg.send_message(
-                chat_id, "✅ پنل اضافه شد. تست اتصال: " +
-                ("✅ برقرار است" if ok else f"🚨 {esc(msg_text)}"))
+            # A panel that cannot connect stays INACTIVE (its plans
+            # cannot be sold) until the admin fixes it and a test /
+            # reconnect succeeds; the test detail (shop name, credit,
+            # billing mode for Redox) is shown either way.
+            self.db.run(
+                "UPDATE panels SET last_health=?, last_health_ok=?, "
+                "active=? WHERE id=?",
+                (now_ts(), 1 if ok else 0, 1 if ok else 0, panel_id))
+            if ok:
+                self.tg.send_message(
+                    chat_id, "✅ پنل اضافه و فعال شد. تست اتصال: "
+                    f"✅ برقرار است. {esc(msg_text)}")
+            else:
+                self.tg.send_message(
+                    chat_id, "⚠️ پنل ذخیره شد ولی اتصال برقرار نشد و "
+                    "فعلاً غیرفعال است (پلن‌هایش فروخته نمی‌شوند):\n"
+                    f"🚨 {esc(msg_text)}\n"
+                    "مشخصات را از «✏️ ویرایش مشخصات» اصلاح کنید؛ بعد "
+                    "از ذخیره، اتصال خودکار دوباره تست و در صورت "
+                    "موفقیت پنل فعال می‌شود.")
             return self.admin_panel_detail(chat_id, panel_id)
         if state == "adm_panel_field":
             ok, message = self.update_panel_field(
@@ -7902,6 +11027,18 @@ class ShopBot:
             self.db.audit(tg_id, "code_add", code)
             self.tg.send_message(chat_id, "✅ کد ساخته شد.")
             return self.admin_codes(chat_id)
+        if state == "adm_loggroup_id":
+            raw = normalize_digits(text).strip().replace(" ", "")
+            try:
+                chat_id_value = int(raw)
+            except ValueError:
+                self.tg.send_message(
+                    chat_id, "⚠️ آیدی گروه باید عدد منفی باشد "
+                    "(مثل <code>-1001234567890</code>).")
+                return self.admin_log_group(chat_id)
+            ok, message = self.set_log_group(tg_id, chat_id_value)
+            return self.admin_log_group(
+                chat_id, ("✅ " if ok else "⚠️ ") + message)
         if state == "adm_setting":
             ok, message = self.set_setting_validated(tg_id, data["key"], text)
             if not ok:
@@ -7987,10 +11124,18 @@ class ShopBot:
         if state == "adm_ticket_reply":
             ticket = self.db.one("SELECT * FROM tickets WHERE id=?", (data["ticket_id"],))
             if ticket:
+                first_reply = ticket["status"] == "open"
                 self.notify(ticket["tg_id"],
                             f"✉️ پاسخ پشتیبانی (تیکت #{ticket['id']}):\n{esc(text)}")
                 self.db.run("UPDATE tickets SET status='answered' WHERE id=?",
                             (ticket["id"],))
+                if first_reply:
+                    owner = self.db.one(
+                        "SELECT * FROM users WHERE tg_id=?",
+                        (ticket["tg_id"],))
+                    self.log_ticket_event(
+                        ticket["id"], owner or user,
+                        ticket["category"], "answered")
                 self.tg.send_message(chat_id, "✅ پاسخ ارسال شد.")
             return
         self.show_admin(chat_id, user)
@@ -8052,13 +11197,71 @@ class ShopBot:
                     "این دکمه قدیمی شده است. از منوی اصلی ادامه بدهید 👇",
                     kb([[("🏠 خانه", "home")]]))
 
-    def _handle_callback(self, cb):
-        tg_id, username, first_name = self._sender(cb)
-        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id", tg_id)
-        data = cb.get("data") or ""
+    def handle_group_callback(self, cb, tg_id, username, first_name,
+                              chat_id, action, parts):
+        """Buttons inside the log group: only receipt approve/reject
+        and ticket-reply, only in the configured log group, only by
+        admins. Everything else is silently ignored (a popup for a
+        non-admin pressing an admin button; no group message)."""
+        try:
+            self.tg._nav_edit = None  # never edit-in-place in a group
+        except Exception:
+            pass
+        if action not in ("adm_approve", "adm_reject",
+                          "adm_ticket_reply") or \
+                chat_id != self.log_group_id():
+            if cb.get("id") not in (None, "0"):
+                self.tg.answer_callback(cb.get("id"))
+            return
+        if not self.is_admin(tg_id):
+            if cb.get("id") not in (None, "0"):
+                self.tg.answer_callback(
+                    cb.get("id"),
+                    "⛔ فقط ادمین‌ها می‌توانند این دکمه را بزنند.")
+            return
         if cb.get("id") not in (None, "0"):
             self.tg.answer_callback(cb.get("id"))
         user = self.db.ensure_user(tg_id, username, first_name)
+        if action == "adm_ticket_reply":
+            # The reply text is collected in the admin's private
+            # chat, never in the group.
+            self.db.set_state(tg_id, "adm_ticket_reply",
+                              {"ticket_id": int(parts[1])})
+            if not self.notify(
+                    tg_id, f"✉️ پاسخ تیکت #{parts[1]} را همین‌جا "
+                    "بنویسید:"):
+                self.db.set_state(tg_id, "")
+            return
+        msg = cb.get("message") or {}
+        self._receipt_cb = (
+            chat_id, msg.get("message_id"),
+            msg.get("caption") or msg.get("text") or "",
+            bool(msg.get("caption") or msg.get("photo")))
+        return self.handle_admin_callback(chat_id, user, action, parts)
+
+    def _handle_callback(self, cb):
+        tg_id, username, first_name = self._sender(cb)
+        chat = ((cb.get("message") or {}).get("chat") or {})
+        chat_id = chat.get("id", tg_id)
+        data = cb.get("data") or ""
+        parts = data.split(":")
+        action = parts[0]
+        if chat.get("type") in ("group", "supergroup", "channel"):
+            return self.handle_group_callback(
+                cb, tg_id, username, first_name, chat_id, action, parts)
+        if cb.get("id") not in (None, "0"):
+            self.tg.answer_callback(cb.get("id"))
+        existed = self.db.one("SELECT 1 FROM users WHERE tg_id=?",
+                              (tg_id,))
+        user = self.db.ensure_user(tg_id, username, first_name)
+        if not existed:
+            self.log_new_user(user)
+        if action in ("adm_approve", "adm_reject"):
+            msg = cb.get("message") or {}
+            self._receipt_cb = (
+                chat_id, msg.get("message_id"),
+                msg.get("caption") or msg.get("text") or "",
+                bool(msg.get("caption") or msg.get("photo")))
         if user["banned"] and not self.is_admin(tg_id):
             self.tg.send_message(chat_id, "⛔ دسترسی شما محدود شده است.")
             return
@@ -8066,8 +11269,6 @@ class ShopBot:
                 self.db.setting("maintenance_mode") == "1":
             self.tg.send_message(chat_id, "🛠 ربات موقتاً در حال به‌روزرسانی است.")
             return
-        parts = data.split(":")
-        action = parts[0]
         # Navigating away cancels any half-finished input flow, so the
         # next plain text is not swallowed as e.g. a receipt/last4.
         # (discount_ready survives: it is meant for the next checkout.)
@@ -8077,7 +11278,8 @@ class ShopBot:
                 (action.startswith(("builder_", "adm_")) and action not in
                  ("builder_renew_confirm", "builder_transfer_confirm",
                   "adm_builder_broadcast_confirm",
-                  "wallet_transfer_confirm")):
+                  "wallet_transfer_confirm") and
+                 not action.startswith("adm_cpw")):
             if (user["state"] or "") not in ("", "discount_ready"):
                 self.db.set_state(tg_id, "")
                 user = self.db.one("SELECT * FROM users WHERE tg_id=?",
@@ -8100,6 +11302,11 @@ class ShopBot:
                 page = int(parts[2]) if len(parts) > 2 else 0
                 return self.show_plans(chat_id, user, arg, page, idx)
             return self.show_plans(chat_id, user, arg)
+        if action == "kindcat":
+            return self.show_plans_by_kind(
+                chat_id, user, parts[1] if len(parts) > 1 else "",
+                int(parts[2]) if len(parts) > 2 and
+                parts[2].isdigit() else 0)
         if action == "plan":
             return self.show_plan_detail(chat_id, user, int(parts[1]))
         if action == "pay_card":
@@ -8117,6 +11324,12 @@ class ShopBot:
                 return
             plan = self.db.one("SELECT * FROM plans WHERE id=?",
                                (int(parts[1]),))
+            if not plan or not plan["active"] or \
+                    not self.panel_healthy(plan["panel_id"]):
+                self.tg.send_message(
+                    chat_id, "⚠️ این سرویس موقتاً در دسترس نیست و "
+                             "مبلغی از شما گرفته نشد.")
+                return
             price = data.get("price", self.plan_price(user, plan))
             if data.get("discount_code") and \
                     not self.consume_code(data["discount_code"]):
@@ -8153,7 +11366,9 @@ class ShopBot:
         if action == "card":
             return self.send_service_card(chat_id, user, int(parts[1]))
         if action in ("svc_qr", "svc_wg", "svc_chart", "svc_revoke",
-                      "svc_revoke_confirm", "extra_device",
+                      "svc_revoke_confirm", "svc_reset",
+                      "svc_reset_confirm", "svc_pause", "svc_pause_confirm",
+                      "svc_resume", "svc_resume_confirm", "extra_device",
                       "extra_device_wallet", "extra_device_card"):
             service = self.db.one(
                 "SELECT * FROM services WHERE id=? AND tg_id=?",
@@ -8205,11 +11420,40 @@ class ShopBot:
                 if ok and result:
                     self.send_qr(chat_id, result, "📷 QR لینک جدید")
                 return
-            # extra device purchase (1 device)
-            if service_kind_of(service) in ("unlimited", "proxy"):
+            if action == "svc_reset":
+                allowed, quote_text = self.customer_reset_quote(service)
+                if not allowed:
+                    self.tg.send_message(chat_id, f"⚠️ {esc(quote_text)}")
+                    return
                 self.tg.send_message(
-                    chat_id, "دستگاه اضافه برای پلن نامحدود/پروکسی "
-                             "تلگرام فروخته نمی‌شود.")
+                    chat_id, esc(quote_text),
+                    kb([[("✅ بله، ریست کن",
+                          f"svc_reset_confirm:{service['id']}", "success"),
+                         ("لغو", f"svc:{service['id']}")]]))
+                return
+            if action in ("svc_pause", "svc_resume"):
+                verb = "متوقف" if action == "svc_pause" else "دوباره فعال"
+                self.tg.send_message(
+                    chat_id, f"سرویس {verb} شود؟",
+                    kb([[("✅ بله",
+                          f"{action}_confirm:{service['id']}", "success"),
+                         ("لغو", f"svc:{service['id']}")]]))
+                return
+            if action in ("svc_reset_confirm", "svc_pause_confirm",
+                          "svc_resume_confirm"):
+                verb = action.split("_")[1]
+                ok, message = self.customer_service_action(
+                    tg_id, service["id"], verb, owner_id=tg_id)
+                self.tg.send_message(
+                    chat_id, ("✅ " if ok else "⚠️ ") + esc(message),
+                    kb([[("🔙 سرویس", f"svc:{service['id']}")]]))
+                return
+            # extra device purchase (1 device)
+            if service_kind_of(service) in ("unlimited", "proxy",
+                                            "dns"):
+                self.tg.send_message(
+                    chat_id, "دستگاه اضافه برای این نوع سرویس "
+                             "فروخته نمی‌شود.")
                 return
             if self.db.setting("extra_devices_enabled", "1") != "1":
                 self.tg.send_message(chat_id, "دستگاه اضافه غیرفعال است.")
@@ -8254,8 +11498,7 @@ class ShopBot:
                     chat_id, "رزرو برای پلن نامحدود نیست؛ تمدیدش با "
                              "خرید پلن جدید و لینک تازه انجام می‌شود.")
                 return
-            amount = self.plan_price(user, plan) if plan else \
-                self.extra_price(user, service["gb"] or 0)
+            amount = self.service_renew_amount(user, service, plan)
             nonce = secrets.token_hex(4)
             self.db.set_state(tg_id, "checkout", {"nonce": nonce, "price": amount})
             label = "تمدید" if action == "renew" else "رزرو تمدید"
@@ -8280,8 +11523,7 @@ class ShopBot:
             kind = "renew" if action.startswith("renew") else "reserve"
             plan = self.db.one("SELECT * FROM plans WHERE id=?",
                                (service["plan_id"],)) if service["plan_id"] else None
-            amount = self.plan_price(user, plan) if plan else \
-                self.extra_price(user, service["gb"] or 0)
+            amount = self.service_renew_amount(user, service, plan)
             if service_kind_of(service) == "unlimited":
                 # Renew = buy a new unlimited plan (new link); the
                 # old paid plan stays untouched until its expiry.
@@ -8459,30 +11701,55 @@ class ShopBot:
                 kb([[("🆘 پشتیبانی", "support")], [("🏠 خانه", "home")]]))
             return
         if action == "custom_plan":
-            if self.db.setting("custom_plan_enabled") != "1":
-                self.tg.send_message(chat_id, "پلن دلخواه فعلاً غیرفعال است.")
+            return self.show_custom_kinds(chat_id, user)
+        if action == "custom_kind":
+            kind = parts[1] if len(parts) > 1 else ""
+            if kind not in CUSTOM_KINDS:
+                return self.show_custom_kinds(chat_id, user)
+            return self.prompt_custom_gb(chat_id, user, kind)
+        if action == "custom_renew":
+            service = self.db.one(
+                "SELECT * FROM services WHERE id=? AND tg_id=?",
+                (int(parts[1]), tg_id))
+            if not service:
+                self.tg.send_message(chat_id, "سرویس پیدا نشد.")
                 return
-            self.db.set_state(tg_id, "awaiting_custom_plan")
-            self.tg.send_message(
-                chat_id, "حجم (گیگ) و مدت (روز) را بفرستید. "
-                         "مثال: <code>20 30</code>",
-                         kb([[("❌ لغو", "home")]]))
-            return
-        if action == "custom_pay":
+            return self.prompt_custom_gb(
+                chat_id, user, service_kind_of(service), service)
+        if action == "custom_days":
             data = self.db.state_data(user)
-            gb, days, amount = data.get("gb"), data.get("days"), data.get("price", 0)
-            if not gb:
+            if user["state"] != "awaiting_custom_days" or \
+                    data.get("kind") != (parts[1] if len(parts) > 1
+                                         else ""):
+                self.tg.send_message(
+                    chat_id, "این انتخاب منقضی شده؛ دوباره از حجم "
+                             "دلخواه شروع کنید.",
+                    kb([[("🎛 حجم دلخواه", "custom_plan")],
+                        [("🏠 خانه", "home")]]))
                 return
+            return self.show_custom_preview(
+                chat_id, user, data["kind"], float(data["gb"]),
+                int(parts[2]), data.get("service_id"))
+        if action == "custom_reserve":
+            data = self.db.state_data(user)
+            spec = data.get("custom") or {}
+            if not spec or data.get("nonce") != parts[1]:
+                self.tg.send_message(chat_id, "این سفارش منقضی شده است.")
+                return
+            return self.show_custom_preview(
+                chat_id, user, spec["kind"], float(spec["gb"]),
+                int(spec["days"]), spec.get("service_id"),
+                reserve=True)
+        if action == "custom_pay":
+            # custom_pay:wallet|card:<nonce> |
+            # custom_pay:gateway:<nonce>:<gateway>
+            method = parts[1] if len(parts) > 1 else ""
             nonce = parts[2] if len(parts) > 2 else ""
-            if parts[1] == "wallet":
-                return self.checkout_wallet(chat_id, user, None, nonce,
-                                            kind="buy", gb=gb, days=int(days),
-                                            amount=amount)
-            if not self._card_guard(chat_id, user, nonce):
-                return
-            order = self.create_order(tg_id, "buy", amount, gb=gb,
-                                      days=int(days), paid_via="card")
-            return self.start_card_payment(chat_id, user, order)
+            gateway = parts[3] if len(parts) > 3 else ""
+            if method not in ("wallet", "card", "gateway"):
+                return self.show_custom_kinds(chat_id, user)
+            return self.checkout_custom(
+                chat_id, user, method, nonce, gateway)
         if action == "wallet_transfer_confirm" and len(parts) > 1:
             data = self.db.state_data(user)
             if user["state"] != "wallet_transfer_confirm" or \
@@ -8538,6 +11805,8 @@ class ShopBot:
 
     def handle_admin_callback(self, chat_id, user, action, parts):
         tg_id = user["tg_id"]
+        if action.startswith("adm_cpw"):
+            return self._cpw_callback(chat_id, user, action, parts)
         if action == "admin":
             return self.show_admin(chat_id, user)
         if action.startswith("adm_sec_"):
@@ -8573,11 +11842,22 @@ class ShopBot:
                     ok, message = self.driver_for(panel["id"]).test_connection()
                 except Exception as exc:
                     ok, message = False, str(exc)
+                was_ok = panel["last_health_ok"]
                 self.db.run(
                     "UPDATE panels SET last_health=?, last_health_ok=? WHERE id=?",
                     (now_ts(), 1 if ok else 0, panel["id"]))
+                if not ok and was_ok != 0:
+                    self.log_panel_event(panel, False, message)
+                elif ok and was_ok == 0:
+                    self.log_panel_event(panel, True, message)
+                credit = getattr(self._drivers.get(panel["id"]),
+                                 "last_credit_gb", None)
+                if credit is not None and (
+                        (panel["type"] or "").lower() == "redox" or
+                        self._cpw_is_custom_panel(panel)):
+                    self.check_low_credit(panel, credit)
                 results.append(f"{'✅' if ok else '🚨'} {esc(panel['name'])}: "
-                               f"{esc(str(message)[:80])}")
+                               f"{esc(str(message)[:220])}")
             self.db.audit(tg_id, "health_test_all", f"panels={len(results)}")
             self.tg.send_message(chat_id, "\n".join(results)
                                  or "پنل فعالی برای تست نیست.")
@@ -8645,11 +11925,15 @@ class ShopBot:
                 self.db.audit(tg_id, "reserve_approved", f"order={order['id']}")
                 self.notify(order["tg_id"],
                             "✅ پرداخت رزرو تأیید شد؛ با پایان سرویس فعلی فعال می‌شود.")
+                self.log_order_event(order, "paid")
+                self._update_receipt_message(
+                    f"✅ تأیید شد (رزرو) — ادمین <code>{tg_id}</code>")
                 self.tg.send_message(chat_id, "✅ رزرو تأیید شد.")
                 return
             order = self.db.one("SELECT * FROM orders WHERE id=?",
                                 (int(parts[1]),))
             if order and order["status"] == "completed":
+                self._update_receipt_message("✅ قبلاً انجام شده است.")
                 self.tg.send_message(chat_id, "این سفارش قبلاً انجام شده است.")
                 return
             if order and "refunded" in order.keys() and order["refunded"]:
@@ -8672,7 +11956,19 @@ class ShopBot:
                 self.wallet_change(order["tg_id"], order["amount"],
                                    "بازگشت وجه سفارش ناموفق",
                                    order_id=order["id"])
-            self.tg.send_message(chat_id, ("✅ " if ok else "⚠️ ") + esc(msg))
+            if ok:
+                self._update_receipt_message(
+                    f"✅ تأیید شد — ادمین <code>{tg_id}</code>")
+            else:
+                # Keep the buttons: the admin may retry from here.
+                self._receipt_cb = None
+            # In the log group never echo the provision result: for
+            # a new service it IS the customer's subscription link.
+            shown = ("سفارش انجام و تحویل شد." if ok else
+                     "تحویل ناموفق بود؛ از پنل مدیریت دوباره تلاش کنید.") \
+                if chat_id and chat_id < 0 else msg
+            self.tg.send_message(chat_id, ("✅ " if ok else "⚠️ ")
+                                 + esc(shown))
             return
         if action == "adm_reject":
             cur = self.db.conn.execute(
@@ -8690,6 +11986,11 @@ class ShopBot:
                         "status='pending_payment'", (order["tenant_id"],))
                 self.notify(order["tg_id"],
                             "❌ رسید شما تأیید نشد. برای پیگیری با پشتیبانی در تماس باشید.")
+                self.log_order_event(order, "rejected")
+                self._update_receipt_message(
+                    f"❌ رد شد — ادمین <code>{tg_id}</code>")
+            else:
+                self._receipt_cb = None
             self.tg.send_message(chat_id, "رد شد.")
             return
         if action == "adm_users":
@@ -8781,7 +12082,9 @@ class ShopBot:
                 f"{plan_spec_fa(plan)} | "
                 f"{fmt_toman(plan['price'])} | دسته {esc(plan['category'])} | "
                 f"پنل {plan['panel_id']} | دلار {plan['price_usd'] or '—'} | "
-                f"ترتیب {plan['sort']}", kb(rows))
+                f"ترتیب {plan['sort']} | پروتکل: "
+                f"{PLAN_PROTO_FA.get(str(_row_get(plan, 'proto', 'both') or 'both').lower(), 'both')}",
+                kb(rows))
             return
         if action == "adm_plan_fields":
             pid = int(parts[1])
@@ -8790,7 +12093,8 @@ class ShopBot:
                       ("✏️ روز", "days"), ("✏️ قیمت", "price"),
                       ("✏️ دسته", "category"), ("✏️ شماره پنل", "panel_id"),
                       ("✏️ قیمت دلاری", "price_usd"),
-                      ("✏️ ترتیب", "sort")]
+                      ("✏️ ترتیب", "sort"),
+                      ("✏️ پروتکل ردوکس", "proto")]
             rows = [[(label, f"adm_plan_field:{pid}:{field}")
                      for label, field in fields[i:i + 2]]
                     for i in range(0, len(fields), 2)]
@@ -8832,12 +12136,17 @@ class ShopBot:
                 chat_id,
                 "قالب پلن جدید:\n"
                 "📦 حجمی: <code>نام | گیگ | روز | قیمت | دسته | "
-                "شماره پنل</code>\n"
+                "شماره پنل</code> — پروتکل ردوکس اختیاری در انتهای "
+                "قالب کامل: <code>نام | گیگ | روز | قیمت | دسته | "
+                "پنل | دلار | ترتیب | xray</code> "
+                "(xray/wireguard/openvpn/both)\n"
                 "♾️ نامحدود (فقط ردوکس): <code>نام | unlimited | "
                 "تعداد دستگاه | روز | قیمت | دسته | شماره پنل "
                 "ردوکس</code>\n"
                 "✈️ پروکسی تلگرام (فقط ردوکس): <code>نام | proxy | "
-                "گیگ | روز | قیمت | دسته | شماره پنل ردوکس</code>")
+                "گیگ | روز | قیمت | دسته | شماره پنل ردوکس</code>\n"
+                "🌐 DNS (فقط ردوکس): <code>نام | dns | گیگ | روز | "
+                "قیمت | دسته | شماره پنل ردوکس</code>")
             return
         if action == "adm_panels":
             return self.admin_panels(
@@ -8853,15 +12162,15 @@ class ShopBot:
             self.db.run("UPDATE panels SET active=1-active WHERE id=?", (int(parts[1]),))
             self._drivers.clear()
             return self.admin_panels(chat_id)
-        if action == "adm_panel_test":
-            try:
-                ok, msg = self.driver_for(int(parts[1])).test_connection()
-            except Exception as e:
-                ok, msg = False, str(e)
-            self.db.run("UPDATE panels SET last_health=?, last_health_ok=? WHERE id=?",
-                        (now_ts(), 1 if ok else 0, int(parts[1])))
-            self.tg.send_message(chat_id, ("✅ اتصال برقرار است. " if ok else "🚨 ") + esc(msg))
+        if action in ("adm_panel_test", "adm_panel_reconnect"):
+            ok, msg = self.reconnect_panel(int(parts[1]))
+            self.tg.send_message(
+                chat_id, ("✅ اتصال برقرار است. " if ok else "🚨 ") +
+                esc(msg),
+                kb([[("🔙 پنل", f"adm_panel:{parts[1]}")]]))
             return
+        if action == "adm_panel_redox":
+            return self.admin_panel_redox(chat_id, int(parts[1]))
         if action == "adm_panel_add":
             self.db.set_state(tg_id, "adm_panel_add_step",
                               {"step": "name", "fields": {}})
@@ -8958,7 +12267,8 @@ class ShopBot:
             key = parts[1]
             label, group, kind = SETTING_DEFS.get(key, (key, "system", "text"))
             self.db.set_state(tg_id, "adm_setting", {"key": key})
-            current = self.db.setting(key)
+            current = self.db.setting(
+                key, DEFAULT_SETTINGS.get(key, ""))
             shown = mask_secret(current) if kind == "secret" else current
             hint = ("\n🔒 مقدار محرمانه است؛ پیام شما بعد از ذخیره حذف می‌شود."
                     if kind == "secret" else "")
@@ -9068,9 +12378,73 @@ class ShopBot:
                          "segment: all یا agents\nمثال: <code>24 all سلام!</code>")
             return
         if action == "adm_backup":
-            self.send_backup()
-            self.tg.send_message(chat_id, "🗄 بکاپ ارسال شد.")
+            result = self.send_backup()
+            where = ("گروه لاگ و پیام خصوصی" if result["group"]
+                     and result["dm"] else
+                     "گروه لاگ" if result["group"] else "پیام خصوصی")
+            self.tg.send_message(chat_id, f"🗄 بکاپ ارسال شد ({where}).")
             return
+        if action == "adm_loggroup":
+            return self.admin_log_group(chat_id)
+        if action == "adm_loggroup_id":
+            self.db.set_state(tg_id, "adm_loggroup_id")
+            self.tg.send_message(
+                chat_id,
+                "آیدی عددی گروه خصوصی را بفرستید "
+                "(مثل <code>-1001234567890</code>).\n"
+                "ربات باید عضو گروه باشد؛ قبل از ذخیره، پیام تست "
+                "در گروه ارسال می‌شود. راه ساده‌تر: داخل خود گروه "
+                "<code>/setlog</code> بفرستید.")
+            return
+        if action == "adm_loggroup_test":
+            ok, message = self.test_log_group(tg_id)
+            return self.admin_log_group(
+                chat_id, ("✅ " if ok else "⚠️ ") + message)
+        if action == "adm_loggroup_backup":
+            if not self.log_group_id():
+                return self.admin_log_group(
+                    chat_id, "⚠️ اول گروه لاگ را تنظیم کنید.")
+            if not self.log_category_enabled("backup"):
+                return self.admin_log_group(
+                    chat_id, "⚠️ اعلان بکاپ خاموش است؛ اول روشنش کنید.")
+            result = self.send_backup(
+                destination="group",
+                caption="🗄 بکاپ دیتابیس (دستی)")
+            return self.admin_log_group(
+                chat_id,
+                "✅ بکاپ در گروه لاگ ارسال شد." if result["group"]
+                else "⚠️ ارسال به گروه ناموفق بود؛ بکاپ به پیام "
+                     "خصوصی ادمین‌ها رفت.")
+        if action == "adm_loggroup_remove":
+            self.tg.send_message(
+                chat_id,
+                "🗑 گروه لاگ حذف شود؟ اعلان‌ها دیگر به گروه نمی‌روند "
+                "(بکاپ دوباره فقط به پیام خصوصی ادمین‌ها می‌رود).",
+                kb([[("🗑 بله، حذف کن", "adm_loggroup_remove_confirm",
+                      "danger"),
+                     ("لغو", "adm_loggroup")]]))
+            return
+        if action == "adm_loggroup_remove_confirm":
+            _ok, message = self.remove_log_group(tg_id)
+            return self.admin_log_group(chat_id, "✅ " + message)
+        if action == "adm_log_toggle":
+            key = parts[1] if len(parts) > 1 else ""
+            if key == "log_group_enabled" or \
+                    key in {f"log_notify_{c}" for c, _ in LOG_CATEGORIES}:
+                new_value = "0" if self.db.setting(key, "1") == "1" \
+                    else "1"
+                self.set_setting_validated(tg_id, key, new_value)
+            return self.admin_log_group(chat_id)
+        if action == "adm_log_dest":
+            order = ["both", "group", "dm"]
+            current = self.db.setting("log_backup_destination", "both")
+            nxt = order[(order.index(current) + 1) % len(order)] \
+                if current in order else "both"
+            self.set_setting_validated(
+                tg_id, "log_backup_destination", nxt)
+            return self.admin_log_group(
+                chat_id,
+                f"🗄 مقصد بکاپ: {self.LOG_DEST_FA[nxt]}")
         if action == "adm_restore":
             self.db.set_state(tg_id, "adm_restore")
             self.tg.send_message(

@@ -259,7 +259,7 @@ class TestV13(unittest.TestCase):
     def test_migration_v5_idempotent(self):
         botmod.migrate(self.shop.db)
         botmod.migrate(self.shop.db)
-        self.assertEqual(self.shop.db.meta_get("schema_version"), "9")
+        self.assertEqual(self.shop.db.meta_get("schema_version"), "12")
         cols = [r[1] for r in self.shop.db.conn.execute(
             "PRAGMA table_info(services)")]
         self.assertIn("devices", cols)

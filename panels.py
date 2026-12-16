@@ -46,6 +46,129 @@ class PanelError(Exception):
     pass
 
 
+# ---------------------------------------------------------------------------
+# Admin-input hygiene + Persian error text.
+#
+# Panel credentials/URLs are pasted into Telegram by a human, often from
+# a phone keyboard: zero-width joiners, RTL marks, BOMs, surrounding
+# quotes, a copied "Bearer " prefix, Persian/Arabic digits and stray
+# newlines are all common. Before v3.5 those bytes went to the panel
+# verbatim, so a perfectly good key "did not connect" (401) with no
+# hint why. Everything below normalizes at the boundary and explains
+# failures in Persian first (English code/status kept for support).
+# ---------------------------------------------------------------------------
+
+_ZERO_WIDTH_RE = re.compile(
+    "[​‌‍⁠﻿‎‏‪-‮⁦-⁩]")
+_FA_AR_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+                              "01234567890123456789")
+
+
+def normalize_digits_pa(text):
+    """Persian/Arabic digits -> Latin (keys typed on a FA keyboard)."""
+    return str(text if text is not None else "").translate(_FA_AR_DIGITS)
+
+
+def clean_secret_input(value, strip_internal=False):
+    """Trim a pasted secret: zero-width/RTL marks, BOM, surrounding
+    quotes/backticks and outer whitespace. ``strip_internal`` also
+    removes inner whitespace/newlines (tokens/keys never contain any;
+    passwords may, so they keep theirs)."""
+    text = _ZERO_WIDTH_RE.sub("", str(value if value is not None else ""))
+    text = text.strip().strip("`'\"«»").strip()
+    if strip_internal:
+        text = re.sub(r"\s+", "", text)
+    return text
+
+
+_REDOX_KEY_RE = re.compile(r"sk_live_[A-Za-z0-9_\-]+")
+
+
+def clean_redox_api_key(value):
+    """Normalize a pasted Redox API key -> (key, Persian error|None).
+
+    Accepts the shapes admins actually paste: bare key, ``Bearer
+    sk_live_...``, a whole copied line (``API Key: sk_live_...``),
+    quoted, split across lines, or typed with Persian digits. The
+    ``sk_live_`` prefix is mandatory — anything else is rejected here
+    with a clear message instead of a mysterious 401 later."""
+    text = normalize_digits_pa(_ZERO_WIDTH_RE.sub(
+        "", str(value if value is not None else "")))
+    match = _REDOX_KEY_RE.search(re.sub(r"\s+", "", text))
+    if match and len(match.group(0)) >= len("sk_live_") + 4:
+        return match.group(0), None
+    if match:
+        return "", ("کلید API ردوکس ناقص به نظر می‌رسد؛ کلید کامل را از "
+                    "بخش «توسعه» پنل ردوکس کپی کنید (با sk_live_ شروع "
+                    "می‌شود).")
+    return "", ("کلید API ردوکس معتبر نیست؛ کلید باید با sk_live_ شروع "
+                "شود. از بخش «توسعه» پنل ردوکس یک کلید بسازید و همان "
+                "را بفرستید (رمز ورود پنل یا لینک اشتراک، کلید API "
+                "نیست).")
+
+
+def normalize_panel_base_url(value):
+    """Normalize an admin-pasted panel base URL.
+
+    ``panel.example.com:8000`` (no scheme), quoted/zero-width pastes
+    and trailing slashes/punctuation all become a usable https URL.
+    Empty stays empty (caller decides the default)."""
+    text = clean_secret_input(value, strip_internal=True)
+    text = text.rstrip(".,;")
+    if not text or text == "-":
+        return ""
+    if "://" not in text:
+        # host[:port][/path] pasted without a scheme.
+        text = "https://" + text.lstrip("/")
+    return text.rstrip("/")
+
+
+def http_error_fa(status, body=None, what="پنل"):
+    """Persian explanation for an HTTP failure from a panel API."""
+    if status == 429:
+        return (f"{what} موقتاً درخواست‌ها را محدود کرده است "
+                f"(HTTP 429 rate_limited)؛ یک دقیقه صبر کنید و دوباره "
+                f"تلاش کنید (wait a minute and retry).")
+    if status in (401, 403):
+        return (f"احراز هویت {what} رد شد (HTTP {status})؛ نام کاربری/"
+                f"رمز یا توکن/کلید API این پنل را در مدیریت بررسی کنید.")
+    if status == 404:
+        return (f"{what} در این آدرس پیدا نشد (HTTP 404)؛ آدرس پایه پنل "
+                f"(base_url) و مسیر API را بررسی کنید.")
+    if status >= 500:
+        return (f"خطای داخلی {what} (HTTP {status})؛ کمی بعد دوباره "
+                f"تلاش کنید (retry later).")
+    if isinstance(body, str) and body.strip():
+        return (f"پاسخ {what} JSON نبود (HTTP {status})؛ احتمالاً آدرس "
+                f"به صفحه وب پنل اشاره می‌کند، نه API آن. آدرس پایه را "
+                f"بررسی کنید.")
+    return f"درخواست به {what} ناموفق بود (HTTP {status})."
+
+
+def transport_error_fa(exc, what="پنل"):
+    """Classify a transport exception (timeout/DNS/SSL/refused)."""
+    name = exc.__class__.__name__
+    if isinstance(exc, (TimeoutError, socket.timeout)) or \
+            "timed out" in str(exc).lower():
+        detail = ("مهلت اتصال تمام شد (timeout)؛ سرور پنل کند است یا "
+                  "از این هاست در دسترس نیست.")
+    elif isinstance(exc, socket.gaierror):
+        detail = ("نام دامنه پنل پیدا نشد (DNS)؛ آدرس پنل را بررسی "
+                  "کنید.")
+    elif isinstance(exc, ssl.SSLError):
+        detail = ("خطای گواهی SSL پنل؛ گواهی دامنه پنل معتبر/مطابق "
+                  "نیست (یا مسیر CA را در گزینه‌های پنل تنظیم کنید).")
+    elif isinstance(exc, ConnectionRefusedError):
+        detail = "اتصال رد شد (connection refused)؛ سرویس پنل روی آن پورت بالا نیست."
+    elif isinstance(exc, (ConnectionError, OSError)):
+        detail = f"اتصال شبکه به پنل قطع شد ({name})."
+    elif isinstance(exc, ValueError):
+        detail = "آدرس پنل معتبر نیست؛ آدرس پایه (base_url) را بررسی کنید."
+    else:
+        detail = f"خطای اتصال ({name})."
+    return f"panel unreachable — اتصال به {what} برقرار نشد: {detail}"
+
+
 def now_ts():
     return int(time.time())
 
@@ -120,8 +243,24 @@ class PanelConfig:
 # ssl_context) -> (status, body) or (status, body, headers_dict)
 # ---------------------------------------------------------------------------
 
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """A public panel URL must not redirect the bot into the LAN /
+    cloud-metadata range (SSRF via 30x). LAN panels opt in per panel
+    (allow_lan), exactly like the initial URL check."""
+
+    def __init__(self, allow_lan=False):
+        self.allow_lan = allow_lan
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        assert_public_url(newurl, allow_lan=self.allow_lan)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def urllib_transport(method, url, headers=None, json_body=None, form_body=None,
-                     timeout=30, ssl_context=None):
+                     timeout=30, ssl_context=None, allow_lan=False):
     data, hdrs = None, dict(headers or {})
     if json_body is not None:
         data = json.dumps(json_body).encode()
@@ -130,12 +269,22 @@ def urllib_transport(method, url, headers=None, json_body=None, form_body=None,
         data = urllib.parse.urlencode(form_body).encode()
         hdrs.setdefault("Content-Type", "application/x-www-form-urlencoded")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    handlers = [_GuardedRedirectHandler(allow_lan=allow_lan)]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as r:
-            raw = r.read().decode("utf-8", "replace")
+        with opener.open(req, timeout=timeout) as r:
+            raw_bytes = r.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                raise PanelError(
+                    "پاسخ پنل بیش از حد بزرگ است (سقف ۲ مگابایت)؛ "
+                    "آدرس API را بررسی کنید.")
+            raw = raw_bytes.decode("utf-8", "replace")
             return r.status, _maybe_json(raw), dict(r.headers.items())
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", "replace")
+        raw = e.read(MAX_RESPONSE_BYTES + 1)[:MAX_RESPONSE_BYTES] \
+            .decode("utf-8", "replace")
         return e.code, _maybe_json(raw), dict(e.headers.items()) if e.headers else {}
 
 
@@ -151,24 +300,35 @@ def _maybe_json(raw):
 
 def assert_public_url(url, allow_lan=False):
     """SSRF guard for admin-supplied panel URLs / custom recipes."""
-    parsed = urllib.parse.urlparse(url)
+    parsed = urllib.parse.urlparse(normalize_panel_base_url(url))
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise PanelError(f"invalid panel URL: {url!r}")
+        raise PanelError(
+            f"آدرس پنل معتبر نیست (invalid panel URL): {url!r} — "
+            f"مثال درست: https://panel.example.com")
     if allow_lan:
         return
     host = parsed.hostname
     if host in ("localhost",) or host.endswith(".local"):
-        raise PanelError("panel URL points to localhost/LAN; enable allow_lan explicitly")
+        raise PanelError(
+            "آدرس پنل به localhost/شبکه محلی اشاره می‌کند؛ اگر پنل "
+            "واقعاً روی LAN است، «اجازه LAN» را برای این پنل فعال کنید.")
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        return  # DNS failure surfaces later as a connection error
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        infos = [(None, None, None, None, (str(literal), 0))]
+    else:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return  # DNS failure surfaces later as a connection error
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
             raise PanelError(
-                "panel URL resolves to a private/metadata address; "
-                "enable allow_lan explicitly if this panel is really on LAN")
+                "آدرس پنل به یک IP خصوصی/داخلی می‌رسد؛ اگر پنل واقعاً "
+                "روی شبکه محلی است، «اجازه LAN» را فعال کنید.")
 
 
 class BaseDriver:
@@ -177,7 +337,9 @@ class BaseDriver:
     def __init__(self, cfg: PanelConfig, transport=None):
         self.cfg = cfg
         self.transport = transport or urllib_transport
-        self.base = (cfg.base_url or "").rstrip("/")
+        # A scheme-less host pasted by the admin (panel.example.com)
+        # used to produce relative URLs that could never connect.
+        self.base = normalize_panel_base_url(cfg.base_url or "")
         ca = (cfg.options or {}).get("ca_file") or \
             os.environ.get("PANEL_CA_FILE", "") or \
             os.environ.get("PASARGUARD_CA_FILE", "")
@@ -185,20 +347,52 @@ class BaseDriver:
 
     def http(self, method, url, headers=None, json_body=None, form_body=None):
         if not url.startswith("http"):
+            if not self.base:
+                raise PanelError(
+                    "آدرس پایه این پنل تنظیم نشده است؛ از مدیریت ← "
+                    "پنل‌ها ← ویرایش مشخصات، «آدرس پنل» را وارد کنید.")
             url = self.base + url
         kwargs = {"ssl_context": self._ssl} if self._ssl else {}
+        if getattr(self.cfg, "allow_lan", False):
+            kwargs["allow_lan"] = True
+        timeout = getattr(self, "timeout", 30) or 30
         try:
             result = self.transport(method, url, headers=headers or {},
                                     json_body=json_body, form_body=form_body,
-                                    timeout=30, **kwargs)
-        except TypeError:
-            result = self.transport(method, url, headers=headers or {},
-                                    json_body=json_body, form_body=form_body, timeout=30)
+                                    timeout=timeout, **kwargs)
+        except TypeError as e:
+            # Only a transport that rejects an optional kwarg
+            # (ssl_context / allow_lan) may be retried without it.
+            # Retrying any other TypeError would re-send the request
+            # (double-create risk).
+            if "ssl_context" not in str(e) and "allow_lan" not in str(e):
+                raise PanelError(transport_error_fa(e)) from e
+            try:
+                result = self.transport(
+                    method, url, headers=headers or {},
+                    json_body=json_body, form_body=form_body,
+                    timeout=timeout)
+            except Exception as e2:
+                raise PanelError(transport_error_fa(e2)) from e2
+        except PanelError:
+            raise
         except Exception as e:  # connection refused, TLS, timeout...
-            raise PanelError(f"panel unreachable: {e.__class__.__name__}") from e
+            raise PanelError(transport_error_fa(e)) from e
         if len(result) == 2:
-            return result[0], result[1], {}
-        return result
+            status, body, hdrs = result[0], result[1], {}
+        else:
+            status, body, hdrs = result
+        if status == 429:
+            # Rate-limited on every driver: surface one clear,
+            # retryable Persian error instead of each driver's
+            # generic "failed (HTTP 429)".
+            server_msg = ""
+            if isinstance(body, dict):
+                server_msg = str(body.get("message") or
+                                 body.get("detail") or "")
+            raise PanelError(http_error_fa(429, body) +
+                             (f" [{server_msg}]" if server_msg else ""))
+        return status, body, hdrs
 
     def abs_url(self, url):
         if not url:
@@ -209,12 +403,28 @@ class BaseDriver:
         return url
 
     # interface ---------------------------------------------------------
+    @staticmethod
+    def _not_found_is_user(body, username):
+        """True when a 404 body is the panel saying "no such user"
+        (auth + API path proven) rather than a generic web-server
+        404 (wrong base_url — the old false-positive health check)."""
+        if not isinstance(body, dict):
+            return False
+        text = " ".join(str(body.get(k) or "") for k in
+                        ("detail", "message", "error", "msg")).lower()
+        return username.lower() in text or "user" in text or \
+            "کاربر" in text
+
     def test_connection(self):
         try:
-            self.get_service("__healthcheck_nonexistent__")
-            return True, "ok"
+            info = self.get_service("__healthcheck_nonexistent__")
         except PanelError as e:
             return False, str(e)
+        if info is not None:
+            return True, "ok"
+        # A bare 404 proves nothing: a wrong base_url also 404s.
+        # Drivers with a real identity endpoint override this.
+        return False, http_error_fa(404)
 
     def create_service(self, username, gb, days, note=""): raise NotImplementedError
     def get_service(self, username, external_id=""): raise NotImplementedError
@@ -271,7 +481,9 @@ class MarzbanFamilyDriver(BaseDriver):
                        "grant_type": "password"})
         token = body.get("access_token") if isinstance(body, dict) else None
         if status != 200 or not token:
-            raise PanelError(f"{self.type} auth failed (HTTP {status})")
+            raise PanelError(
+                f"{self.type} auth failed (HTTP {status}) — " +
+                http_error_fa(status, body, "پنل"))
         self._token = token
         return token
 
@@ -283,6 +495,29 @@ class MarzbanFamilyDriver(BaseDriver):
             headers = {"Authorization": f"Bearer {self._token_value()}"}
             status, body, _ = self.http(method, path, headers=headers, json_body=json_body)
         return status, body
+
+    def test_connection(self):
+        try:
+            # Identity endpoint first: proves base_url + credentials.
+            status, body = self._call("GET", "/api/admin")
+            if status == 200 and isinstance(body, dict):
+                who = body.get("username") or ""
+                return True, "ok" + (f" (ادمین پنل: {who})" if who else "")
+            if status in (401, 403):
+                return False, http_error_fa(status, body)
+            # Builds without /api/admin: a user-not-found 404 from the
+            # real user endpoint still proves auth + API path; a
+            # generic 404 (wrong base_url) does not.
+            probe = "__healthcheck_nonexistent__"
+            status, body = self._call(
+                "GET", "/api/user/" + urllib.parse.quote(probe, safe=""))
+            if status == 200 and isinstance(body, dict):
+                return True, "ok"
+            if status == 404 and self._not_found_is_user(body, probe):
+                return True, "ok"
+            return False, http_error_fa(status, body)
+        except PanelError as e:
+            return False, str(e)
 
     def _info(self, body, username=""):
         return ServiceInfo(
@@ -444,7 +679,8 @@ class MarzneshinDriver(BaseDriver):
                        "grant_type": "password"})
         token = body.get("access_token") if isinstance(body, dict) else None
         if status != 200 or not token:
-            raise PanelError(f"marzneshin auth failed (HTTP {status})")
+            raise PanelError(f"marzneshin auth failed (HTTP {status}) — "
+                             + http_error_fa(status, body, "پنل"))
         self._token = token
         return token
 
@@ -456,6 +692,25 @@ class MarzneshinDriver(BaseDriver):
             headers = {"Authorization": f"Bearer {self._token_value()}"}
             status, body, _ = self.http(method, path, headers=headers, json_body=json_body)
         return status, body
+
+    def test_connection(self):
+        try:
+            status, body = self._call("GET", "/api/admins/me")
+            if status == 200 and isinstance(body, dict):
+                who = body.get("username") or ""
+                return True, "ok" + (f" (ادمین پنل: {who})" if who else "")
+            if status in (401, 403):
+                return False, http_error_fa(status, body)
+            probe = "__healthcheck_nonexistent__"
+            status, body = self._call(
+                "GET", "/api/users/" + urllib.parse.quote(probe, safe=""))
+            if status == 200 and isinstance(body, dict):
+                return True, "ok"
+            if status == 404 and self._not_found_is_user(body, probe):
+                return True, "ok"
+            return False, http_error_fa(status, body)
+        except PanelError as e:
+            return False, str(e)
 
     def _info(self, body, username=""):
         return ServiceInfo(
@@ -566,10 +821,13 @@ class XuiDriver(BaseDriver):
                 form_body={"username": self.cfg.secret("USERNAME"),
                            "password": self.cfg.secret("PASSWORD")})
             if status != 200 or (isinstance(body, dict) and body.get("success") is False):
-                raise PanelError(f"3x-ui login failed (HTTP {status})")
+                raise PanelError(f"3x-ui login failed (HTTP {status}) — "
+                                     + http_error_fa(status, body, "پنل"))
         self._cookie = headers.get("Set-Cookie", cookie).split(";")[0]
         if not self._cookie:
-            raise PanelError("3x-ui login returned no session cookie")
+            raise PanelError("ورود به پنل 3x-ui انجام شد ولی کوکی نشست "
+                             "برنگشت؛ آدرس پنل/مسیر (web base path) را "
+                             "بررسی کنید.")
 
     def _call(self, method, path, json_body=None):
         status, body, _ = self.http(method, path, headers=self._headers(),
@@ -579,6 +837,18 @@ class XuiDriver(BaseDriver):
             status, body, _ = self.http(method, path, headers=self._headers(),
                                         json_body=json_body)
         return status, body
+
+    def test_connection(self):
+        try:
+            status, body = self._call("GET", "/panel/api/inbounds/list")
+            if status == 200 and isinstance(body, dict) and \
+                    body.get("success") is not False:
+                obj = body.get("obj")
+                count = len(obj) if isinstance(obj, list) else None
+                return True, "ok" + (f" ({count} اینباند)" if count is not None else "")
+            return False, http_error_fa(status, body)
+        except PanelError as e:
+            return False, str(e)
 
     def _inbound_ids(self):
         ids = self.cfg.options.get("inbound_ids") or \
@@ -697,7 +967,9 @@ class HiddifyDriver(BaseDriver):
     def _call(self, method, path, json_body=None):
         key = self.cfg.secret("API_KEY") or self.cfg.secret("TOKEN")
         if not key:
-            raise PanelError("hiddify API key (admin UUID) not configured in env")
+            raise PanelError("کلید API هیدیفای (UUID ادمین) برای این پنل "
+                             "تنظیم نشده است؛ از مدیریت ← پنل‌ها آن را "
+                             "وارد کنید.")
         return self.http(method, path, headers={"Hiddify-API-Key": key},
                          json_body=json_body)[:2]
 
@@ -800,8 +1072,10 @@ class HiddifyDriver(BaseDriver):
 
     def test_connection(self):
         try:
-            status, _ = self._call("GET", "/api/v2/panel/info/")
-            return (status == 200), f"HTTP {status}"
+            status, body = self._call("GET", "/api/v2/panel/info/")
+            if status == 200 and isinstance(body, (dict, list)):
+                return True, "ok"
+            return False, http_error_fa(status, body)
         except PanelError as e:
             return False, str(e)
 
@@ -816,10 +1090,30 @@ class RemnawaveDriver(BaseDriver):
     def _call(self, method, path, json_body=None):
         token = self.cfg.secret("TOKEN") or self.cfg.secret("API_KEY")
         if not token:
-            raise PanelError("remnawave API token not configured in env")
+            raise PanelError("توکن API رمناویو برای این پنل تنظیم نشده است؛ "
+                             "از مدیریت ← پنل‌ها آن را وارد کنید.")
         return self.http(method, path,
                          headers={"Authorization": f"Bearer {token}"},
                          json_body=json_body)[:2]
+
+    def test_connection(self):
+        try:
+            status, body = self._call("GET", "/api/internal-squads")
+            if status == 200 and isinstance(body, (dict, list)):
+                return True, "ok"
+            if status in (401, 403):
+                return False, http_error_fa(status, body)
+            probe = "__healthcheck_nonexistent__"
+            status, body = self._call(
+                "GET", "/api/users/by-username/" +
+                urllib.parse.quote(probe, safe=""))
+            if status == 200 and isinstance(body, dict):
+                return True, "ok"
+            if status == 404 and self._not_found_is_user(body, probe):
+                return True, "ok"
+            return False, http_error_fa(status, body)
+        except PanelError as e:
+            return False, str(e)
 
     @staticmethod
     def _unwrap(body):
@@ -973,19 +1267,32 @@ class RedoxDriver(BaseDriver):
 
     @classmethod
     def _normalize_base(cls, base):
-        base = (base or "").rstrip("/")
+        """Anything an admin plausibly pastes -> the real API base.
+
+        Empty, the shop/login domain (redox.covsl.shop, with or
+        without scheme/www), the API host alone, /api, /v1, a full
+        /api/v1/... endpoint or even a subscription link all mean
+        the default Seller API. A genuinely different host is kept
+        (scheme added when missing; /api gains its /v1)."""
+        base = normalize_panel_base_url(base or "")
         if not base:
             return cls.DEFAULT_BASE
         parsed = urllib.parse.urlparse(base)
         host = (parsed.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
         path = parsed.path.rstrip("/")
-        if host == "redox.covsl.shop":
+        if host == "redox.covsl.shop" or host.endswith(".redox.covsl.shop"):
             # The shop/login domain is not the API host.
             return cls.DEFAULT_BASE
-        if host == "su.randomatic.ir" and path in ("", "/api"):
+        if host == "su.randomatic.ir":
+            # Host-only, /api, /v1, /api/v1, /api/v1/me, /api/sub/<id>
+            # pastes all denote this same Seller API.
             return cls.DEFAULT_BASE
         if path == "/api":
             return base + "/v1"
+        if path in ("", "/"):
+            return base
         return base
 
     # -- plumbing ------------------------------------------------------
@@ -997,13 +1304,20 @@ class RedoxDriver(BaseDriver):
         # the Redox API host. For MAIN, only PANEL_REDOX_* is read.
         creds = self.cfg.credentials or {}
         token = creds.get("TOKEN") or creds.get("API_KEY") or ""
-        if token:
-            return token
-        ref = re.sub(r"[^A-Z0-9]", "_", (self.cfg.cred_ref or "MAIN").upper())
-        if ref == "MAIN":
-            return (os.environ.get("PANEL_REDOX_TOKEN", "") or
-                    os.environ.get("PANEL_REDOX_API_KEY", ""))
-        return self.cfg.secret("TOKEN") or self.cfg.secret("API_KEY")
+        if not token:
+            ref = re.sub(r"[^A-Z0-9]", "_",
+                         (self.cfg.cred_ref or "MAIN").upper())
+            if ref == "MAIN":
+                token = (os.environ.get("PANEL_REDOX_TOKEN", "") or
+                         os.environ.get("PANEL_REDOX_API_KEY", ""))
+            else:
+                token = self.cfg.secret("TOKEN") or \
+                    self.cfg.secret("API_KEY")
+        # A key stored before input-cleaning existed may still carry
+        # "Bearer ", newlines or zero-width marks; extract the real
+        # sk_live_... token instead of sending the paste verbatim.
+        cleaned, _err = clean_redox_api_key(token)
+        return cleaned or clean_secret_input(token, strip_internal=True)
 
     def _call(self, method, path, json_body=None):
         token = self._api_key()
@@ -1012,8 +1326,10 @@ class RedoxDriver(BaseDriver):
             env_name = "PANEL_REDOX_TOKEN" if ref == "MAIN" \
                 else f"PANEL_{ref}_TOKEN"
             raise PanelError(
-                f"redox API key not configured (set {env_name} "
-                f"or enter it in the bot admin panel)")
+                "کلید API ردوکس برای این پنل تنظیم نشده است؛ از "
+                "مدیریت ← پنل‌ها ← ویرایش مشخصات ← «توکن API» کلید "
+                f"sk_live_... را وارد کنید (یا {env_name} در .env). "
+                "(redox API key not configured)")
         return self.http(method, path,
                          headers={"Authorization": f"Bearer {token}"},
                          json_body=json_body)[:2]
@@ -1030,8 +1346,40 @@ class RedoxDriver(BaseDriver):
         "rotate_failed", "delete_failed", "not_found", "not_pending",
         "rate_limited", "server_error")
 
-    @staticmethod
-    def _error(action, status, body):
+    # Persian explanation per documented error code; the raw code +
+    # server message stay in the text for support/debugging.
+    ERROR_FA = {
+        "invalid_key": "کلید API ردوکس اشتباه یا باطل است؛ کلید درست "
+                       "(sk_live_...) را از بخش «توسعه» پنل ردوکس "
+                       "بردارید و در مدیریت ← پنل‌ها اصلاح کنید.",
+        "unauthorized": "احراز هویت ردوکس رد شد؛ کلید API این پنل را "
+                        "بررسی کنید.",
+        "not_a_seller": "این حساب ردوکس فروشنده نیست؛ با حساب "
+                        "فروشندگی وارد شوید یا از پشتیبانی ردوکس "
+                        "فروشندگی بگیرید.",
+        "rate_limited": "سقف درخواست ردوکس (۱۲۰ در دقیقه) پر شده؛ "
+                        "یک دقیقه صبر کنید (wait a minute and retry).",
+        "server_error": "خطای داخلی سرور ردوکس؛ کمی بعد دوباره تلاش "
+                        "کنید (retry later).",
+        "proto_unavailable": "این پروتکل روی حساب/سرورهای ردوکس شما "
+                             "فعال نیست؛ پروتکل دیگری برای پلن "
+                             "انتخاب کنید.",
+        "dns_unavailable": "سرویس DNS ردوکس در دسترس نیست؛ کمی بعد "
+                           "دوباره تلاش کنید.",
+        "dns_off_for_seller": "DNS برای حساب فروشندگی شما خاموش است؛ "
+                              "از پشتیبانی ردوکس فعال‌سازی بخواهید.",
+        "no_channels": "هیچ کانال/پروتکلی برای این کانفیگ انتخاب نشده "
+                       "است.",
+        "label_duplicate": "نام داخلی این سرویس قبلاً در ردوکس ثبت "
+                           "شده است.",
+        "label_required": "نام داخلی سرویس برای ردوکس ارسال نشد.",
+        "not_found": "این سرویس در ردوکس پیدا نشد (شاید حذف شده).",
+        "bad_request": "ردوکس درخواست را رد کرد؛ مشخصات پلن/سرویس را "
+                       "بررسی کنید.",
+    }
+
+    @classmethod
+    def _error(cls, action, status, body):
         code = message = ""
         if isinstance(body, dict):
             code = str(body.get("error") or "")
@@ -1040,17 +1388,28 @@ class RedoxDriver(BaseDriver):
         if code:
             text += f" {code}"
         text += ")"
+        fa = cls.ERROR_FA.get(code)
+        if not fa and isinstance(body, str) and body.strip():
+            # HTML/text instead of JSON: wrong base or a proxy error
+            # page — say so even on 5xx.
+            fa = ("پاسخ ردوکس JSON نبود؛ احتمالاً آدرس پایه پنل "
+                  "اشتباه است (باید https://su.randomatic.ir/api/v1 "
+                  "باشد) یا سرور واسط خطا داده است.")
+        if not fa:
+            if status == 401:
+                fa = cls.ERROR_FA["unauthorized"]
+            elif status == 403:
+                fa = cls.ERROR_FA["not_a_seller"]
+            elif status == 429:
+                fa = cls.ERROR_FA["rate_limited"]
+            elif status >= 500:
+                fa = cls.ERROR_FA["server_error"]
+        if fa:
+            text += f" — {fa}"
         if message:
-            text += f": {message}"
-        elif body:
+            text += f" [{message}]"
+        elif body and not isinstance(body, str):
             text += f": {str(body)[:200]}"
-        if status == 429 or code == "rate_limited":
-            text += (" — rate limited (120 req/min); "
-                     "wait a minute and retry")
-        elif status >= 500 or code == "server_error":
-            text += " — Redox server error; retry later"
-        elif status == 401 or code in ("unauthorized", "invalid_key"):
-            text += " — check the Redox API key in the admin panel"
         return PanelError(text)
 
     @staticmethod
@@ -1175,15 +1534,44 @@ class RedoxDriver(BaseDriver):
         return self._call_ok("GET", "/wallet", "wallet",
                              ok_statuses=(200,))
 
+    def account_summary(self):
+        """Admin wallet view: shop, credit, billing mode, price/GB,
+        active configs and server locations. Servers are best-effort
+        (a /servers hiccup must not hide the wallet)."""
+        me = self.me()
+        if me.get("isSeller") is False:
+            raise self._error("me", 403, {"error": "not_a_seller"})
+        wallet = self.wallet()
+        credit = self._num(wallet.get("creditGb"), "creditGb")
+        if credit is None:
+            credit = self._num(me.get("creditGb"), "creditGb")
+        try:
+            servers = self.servers()
+        except PanelError:
+            servers = []
+        return {
+            "shop_name": me.get("shopName") or me.get("displayName") or "",
+            "seller_id": me.get("sellerId"),
+            "credit_gb": credit,
+            "billing_mode": self.billing_mode(wallet),
+            "toman_per_gb": self.effective_toman_per_gb(wallet),
+            "active_configs": me.get("activeConfigs"),
+            "servers": servers,
+            "wallet": wallet,
+        }
+
     def servers(self):
         """Online locations available to this seller (GET /servers)."""
         status, body = self._call("GET", "/servers")
         if status != 200 or not isinstance(body, (dict, list)):
             raise self._error("servers", status, body)
         if isinstance(body, list):
-            return body
-        servers = body.get("servers")
-        return servers if isinstance(servers, list) else []
+            return [s for s in body if isinstance(s, dict)]
+        for key in ("servers", "data", "items", "results", "locations"):
+            servers = body.get(key)
+            if isinstance(servers, list):
+                return [s for s in servers if isinstance(s, dict)]
+        return []
 
     def stats(self):
         return self._call_ok("GET", "/stats", "stats", ok_statuses=(200,))
@@ -1221,6 +1609,8 @@ class RedoxDriver(BaseDriver):
             balances = wallet.get("balances") or {}
             credit_gb = self._num(balances.get("sellerCreditGb"),
                                   "sellerCreditGb")
+        if credit_gb is not None:
+            self.last_credit_gb = credit_gb
         mode = self.billing_mode(wallet)
         if mode == "live":
             billing = wallet.get("billing") or {}
@@ -1252,13 +1642,33 @@ class RedoxDriver(BaseDriver):
             body = self.me()
         except PanelError as e:
             return False, str(e)
+        if not any(body.get(k) is not None for k in
+                   ("sellerId", "shopName", "displayName", "isSeller",
+                    "creditGb")):
+            # 200 + unrelated JSON: some other service answered.
+            return False, ("پاسخ این آدرس شبیه API ردوکس نیست؛ آدرس "
+                           "پایه باید https://su.randomatic.ir/api/v1 "
+                           "باشد (یا خالی بماند تا خودکار تنظیم شود).")
+        if body.get("isSeller") is False:
+            return False, ("redox me failed (HTTP 403 not_a_seller) — "
+                           + self.ERROR_FA["not_a_seller"])
         parts = []
+        if body.get("creditGb") is not None:
+            try:
+                self.last_credit_gb = float(body["creditGb"])
+            except (TypeError, ValueError):
+                pass
         name = body.get("shopName") or body.get("displayName") or ""
         if name:
             parts.append(f"فروشگاه {name}")
         credit = body.get("creditGb")
         if credit is not None:
-            parts.append(f"اعتبار {credit} گیگ")
+            try:
+                parts.append(f"اعتبار {float(credit):g} گیگ")
+            except (TypeError, ValueError):
+                parts.append(f"اعتبار {credit} گیگ")
+        if body.get("activeConfigs") is not None:
+            parts.append(f"{body['activeConfigs']} کانفیگ فعال")
         # Best-effort wallet detail for the admin test message; a
         # wallet hiccup must not mark a working key as broken.
         try:
@@ -1280,13 +1690,14 @@ class RedoxDriver(BaseDriver):
     PROTOS = ("both", "xray", "wireguard", "openvpn", "dns")
     CHANNELS = ("xray", "wireguard", "openvpn", "dns")
 
-    def create_service(self, username, gb, days, note=""):
+    def create_service(self, username, gb, days, note="", proto=None,
+                       channels=None):
         gb_value = self._num(gb, "gb")
         if gb_value is None or gb_value <= 0:
             raise PanelError("redox create needs gb > 0 "
                              "(unlimited-volume plans are not supported)")
         opts = self.cfg.options or {}
-        proto = str(opts.get("proto") or "both").lower()
+        proto = str(proto or opts.get("proto") or "both").lower()
         if proto not in self.PROTOS:
             raise PanelError(
                 f"redox proto must be one of {', '.join(self.PROTOS)}; "
@@ -1304,8 +1715,9 @@ class RedoxDriver(BaseDriver):
         expiry_hours = opts.get("expiry_hours", opts.get("expiryHours"))
         if expiry_hours:
             payload["expiryHours"] = int(expiry_hours)
-        if opts.get("channels") is not None:
-            channels = opts["channels"]
+        if channels is None:
+            channels = opts.get("channels")
+        if channels is not None:
             if not isinstance(channels, (list, tuple)) or not channels:
                 raise PanelError("redox channels must be a non-empty list "
                                  "(empty array -> no_channels)")
@@ -1576,6 +1988,24 @@ class RedoxDriver(BaseDriver):
             f"/configs/{urllib.parse.quote(str(external_id), safe='')}"
             "/reset-traffic/quote",
             "reset-traffic-quote", ok_statuses=(200,))
+
+    def pause_service(self, username, external_id=""):
+        external_id, _ = self._resolve(username, external_id)
+        status, body = self._call(
+            "POST",
+            f"/configs/{urllib.parse.quote(external_id, safe='')}/pause")
+        if status not in (200, 201) or not isinstance(body, dict):
+            raise self._error("pause", status, body)
+        return self.get_service(username, external_id)
+
+    def resume_service(self, username, external_id=""):
+        external_id, _ = self._resolve(username, external_id)
+        status, body = self._call(
+            "POST",
+            f"/configs/{urllib.parse.quote(external_id, safe='')}/resume")
+        if status not in (200, 201) or not isinstance(body, dict):
+            raise self._error("resume", status, body)
+        return self.get_service(username, external_id)
 
     def reset_usage(self, username, external_id=""):
         external_id, _ = self._resolve(username, external_id)
@@ -1905,15 +2335,104 @@ class RedoxDriver(BaseDriver):
 
 
 # ---------------------------------------------------------------------------
-# Custom panel: generic HTTP driver driven by a JSON recipe
+# Custom panel: generic HTTP driver driven by a JSON recipe.
+#
+# Recipe v2 (v1 examples/*.json keep working unchanged):
+#   {"version": 2, "name": "...", "base_url": "https://panel.example.com",
+#    "preset": "rebecca", "allow_lan": false, "timeout": 30,
+#    "auth": {"type": "bearer|api_key|basic|query|login|none",
+#             "header": "X-API-Key", "param": "api_key",
+#             "secret_ref": "TOKEN|API_KEY"},
+#    "endpoints": {"test": {...}, "balance": {...}, "create": {...},
+#                  "get": {...}, "renew": {...}, "modify": {...},
+#                  "delete": {...}, "list": {...}, "reset": {...}},
+#    "response": {"subscription_url": "data.subscription_url",
+#                 "external_id": "data.id", "used_traffic": "data.used",
+#                 "data_limit": "data.total", "expire": "data.expire",
+#                 "status": "data.status", "username": "data.username",
+#                 "balance": "data.balance"},
+#    "units": {"used_traffic": "bytes|kb|mb|gb|auto",
+#              "data_limit": "bytes|kb|mb|gb|auto", "balance": "gb"}}
+# Endpoint spec: {"method": "GET|POST|PUT|PATCH|DELETE",
+#                 "path": "/api/users/{username}", "body": {...}|"json tpl",
+#                 "body_type": "json|form", "query": {...}}
+# Placeholders: {username} {label} {id} {external_id} {gb} {days}
+# {note} {devices} {data_limit_bytes} {data_limit_mb} {data_limit_gb}
+# {expire_ts} {expire_iso} {expire_days} {enable} {enabled}.
+# Secrets never live in the recipe: auth.secret_ref names the DB/env
+# credential slot (TOKEN / API_KEY / USERNAME / PASSWORD).
 # ---------------------------------------------------------------------------
 
+RECIPE_PLACEHOLDERS = {
+    "username", "label", "id", "external_id", "gb", "days", "note",
+    "devices", "data_limit_bytes", "data_limit_mb", "data_limit_gb",
+    "expire_ts", "expire_iso", "expire_days", "enable", "enabled",
+    "group_ids", "service_ids", "inbound_ids", "squad_uuids",
+    "panel_username", "panel_password",
+}
+
+# (action, Persian label, required, default method, default path)
+ENDPOINT_ACTIONS = [
+    ("test", "تست اتصال", False, "GET", "/api/health"),
+    ("balance", "موجودی/اعتبار", False, "GET", "/api/me"),
+    ("create", "ساخت کانفیگ", True, "POST", "/api/users"),
+    ("get", "دریافت مصرف/وضعیت", False, "GET", "/api/users/{username}"),
+    ("renew", "تمدید/تغییر", False, "PUT", "/api/users/{username}"),
+    ("delete", "حذف", False, "DELETE", "/api/users/{username}"),
+    ("list", "فهرست کانفیگ‌ها", False, "GET", "/api/users"),
+    ("reset", "ریست مصرف", False, "POST", "/api/users/{username}/reset"),
+]
+ENDPOINT_LABELS_FA = {a: label for a, label, *_ in ENDPOINT_ACTIONS}
+
+DEFAULT_ENDPOINT_BODIES = {
+    "create": {"username": "{username}", "data_limit": "{data_limit_bytes}",
+               "expire": "{expire_ts}", "note": "{note}"},
+    "renew": {"data_limit": "{data_limit_bytes}", "expire": "{expire_ts}",
+              "enabled": "{enable}"},
+    "modify": {"data_limit": "{data_limit_bytes}", "expire": "{expire_ts}",
+               "enabled": "{enable}"},
+}
+
+# (response key, Persian label)
+RESPONSE_FIELDS = [
+    ("subscription_url", "لینک اشتراک"),
+    ("external_id", "شناسه کانفیگ (id)"),
+    ("used_traffic", "مصرف‌شده"),
+    ("data_limit", "حجم کل"),
+    ("expire", "تاریخ انقضا"),
+    ("status", "وضعیت"),
+    ("username", "نام کاربری روی پنل"),
+    ("balance", "موجودی/اعتبار (گیگ)"),
+]
+RESPONSE_LABELS_FA = dict(RESPONSE_FIELDS)
+
+AUTH_TYPES_FA = {
+    "bearer": "توکن Bearer",
+    "api_key": "کلید API در هدر",
+    "basic": "نام کاربری + رمز (Basic)",
+    "query": "کلید در آدرس (query)",
+    "login": "لاگین و دریافت توکن",
+    "none": "بدون احراز هویت",
+}
+
+UNIT_LABELS_FA = {"bytes": "بایت", "kb": "کیلوبایت", "mb": "مگابایت",
+                  "gb": "گیگابایت", "auto": "خودکار"}
+
+
 def json_path(data, path, default=None):
-    """Tiny JSON-path: 'a.b.0.c' (no wildcards, by design)."""
+    """Tiny JSON-path: 'a.b.0.c', '$.a.b', 'a[0].b' (no wildcards)."""
     if not path:
         return default
+    text = str(path).strip()
+    if text.startswith("$."):
+        text = text[2:]
+    elif text == "$":
+        return data
+    text = re.sub(r"\[(\d+)\]", r".\1", text)
     cur = data
-    for part in str(path).split("."):
+    for part in text.split("."):
+        if part == "":
+            continue
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
         elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
@@ -1925,7 +2444,10 @@ def json_path(data, path, default=None):
 
 def render_template(template, variables):
     """Recursively substitute {var} placeholders; a string that is
-    exactly '{var}' keeps the variable's native type (int/list)."""
+    exactly '{var}' keeps the variable's native type (int/list).
+    Dict/list templates are serialized by json.dumps afterwards, so a
+    value containing quotes/braces can never break out of its JSON
+    string (no template injection)."""
     if isinstance(template, str):
         m = re.fullmatch(r"\{(\w+)\}", template)
         if m and m.group(1) in variables:
@@ -1934,151 +2456,773 @@ def render_template(template, variables):
                       lambda m: str(variables.get(m.group(1), m.group(0))),
                       template)
     if isinstance(template, dict):
-        return {k: render_template(v, variables) for k, v in template.items()}
+        return {render_template(str(k), variables):
+                render_template(v, variables) for k, v in template.items()}
     if isinstance(template, list):
         return [render_template(v, variables) for v in template]
     return template
 
 
-RECIPE_REQUIRED = ("base_url", "endpoints")
+def render_body_template(body, variables):
+    """Endpoint body -> Python object ready for json/form encoding.
+
+    A dict/list body renders structurally (injection-proof). A string
+    body is a JSON text template: placeholders are substituted with
+    JSON-escaped values (a placeholder inside quotes stays a string,
+    a bare placeholder keeps its native JSON type), then parsed."""
+    if body is None:
+        return None
+    if isinstance(body, (dict, list)):
+        return render_template(body, variables)
+    if isinstance(body, str):
+        def _sub(match):
+            name = match.group(1)
+            if name not in variables:
+                return match.group(0)
+            value = variables[name]
+            # Inside a JSON string the surrounding quotes already
+            # exist, so escape the value's JSON-special characters;
+            # outside quotes emit the native JSON literal. Either way
+            # the result parses as exactly one JSON value.
+            return json.dumps(str(value))[1:-1] \
+                if isinstance(value, str) else json.dumps(value)
+        rendered = re.sub(r"\{(\w+)\}", _sub, body)
+        try:
+            return json.loads(rendered)
+        except ValueError:
+            raise PanelError(
+                "بدنه JSON این اندپوینت بعد از جایگذاری مقادیر معتبر "
+                "نشد؛ قالب بدنه را در ویزارد اصلاح کنید.")
+    return body
 
 
-def validate_recipe(recipe):
-    """Return a list of human-readable problems (empty = valid)."""
+def _kv_value(raw):
+    text = raw.strip()
+    if re.fullmatch(r"\{\w+\}", text) or "{" in text:
+        return text  # placeholder(s): rendered later, type preserved
+    low = text.lower()
+    if low in ("true", "بله"):
+        return True
+    if low in ("false", "خیر"):
+        return False
+    if low in ("null", "none", "هیچ"):
+        return None
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    if text[:1] in "[{":
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+    numeric = normalize_digits_pa(text).replace(",", "")
+    if re.fullmatch(r"-?\d+", numeric):
+        return int(numeric)
+    if re.fullmatch(r"-?\d+\.\d+", numeric):
+        return float(numeric)
+    return text
+
+
+def parse_kv_body(text):
+    """Simple key=value body entry (one per line) -> (dict, error_fa).
+
+    Dotted keys nest (``limits.gb={gb}``). Numbers/bools/null are
+    detected; placeholders stay for render time. This is the wizard's
+    no-JSON-needed body editor."""
+    out = {}
+    for lineno, line in enumerate(str(text or "").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            return None, (f"خط {lineno} قالب درستی ندارد؛ هر خط باید "
+                          f"«کلید=مقدار» باشد، مثال: username={{username}}")
+        key, _, raw = line.partition("=")
+        parts = [p.strip() for p in key.strip().split(".") if p.strip()]
+        if not parts or any(not re.fullmatch(r"[A-Za-z0-9_\-]+", p)
+                            for p in parts):
+            return None, f"کلید خط {lineno} معتبر نیست: {key.strip()!r}"
+        cur = out
+        for part in parts[:-1]:
+            nxt = cur.get(part)
+            if not isinstance(nxt, dict):
+                nxt = cur[part] = {}
+            cur = nxt
+        cur[parts[-1]] = _kv_value(raw)
+    return out, None
+
+
+def body_to_kv(body, prefix=""):
+    """Dict body -> key=value lines (wizard edit view)."""
+    lines = []
+    if isinstance(body, dict):
+        for key, value in body.items():
+            path = f"{prefix}{key}"
+            if isinstance(value, dict):
+                lines += body_to_kv(value, path + ".")
+            elif isinstance(value, bool):
+                lines.append(f"{path}={'true' if value else 'false'}")
+            elif value is None:
+                lines.append(f"{path}=null")
+            elif isinstance(value, (list,)):
+                lines.append(f"{path}={json.dumps(value, ensure_ascii=False)}")
+            else:
+                lines.append(f"{path}={value}")
+    return lines
+
+
+_SECRET_KEY_RE = re.compile(
+    r"token|password|passwd|secret|api[_-]?key|authorization|"
+    r"subscription|sub[_-]?url|share[_-]?link|config[_-]?link",
+    re.IGNORECASE)
+
+
+def redact_text(text, secrets=()):
+    """Strip known secrets + bearer/query credentials from a snippet
+    before it reaches an admin message, audit log or error."""
+    out = str(text if text is not None else "")
+    for secret in secrets or ():
+        if secret and len(str(secret)) >= 4:
+            out = out.replace(str(secret), "••••")
+    out = re.sub(r"(?i)(bearer|basic)\s+[A-Za-z0-9._\-+/=]+",
+                 r"\1 ••••", out)
+    out = re.sub(r"(?i)(api[_-]?key|token|password|secret)=[^&\s\"']+",
+                 r"\1=••••", out)
+    out = re.sub(r"sk_live_[A-Za-z0-9_\-]+", "sk_live_••••", out)
+    out = re.sub(r"(https?://\S+?/sub/)\S+", r"\1••••", out)
+    return out
+
+
+def redact_sample(data, secrets=(), _depth=0):
+    """Sample API response safe to show the admin: secret-looking
+    fields masked, known secret values removed, size capped."""
+    if _depth > 5:
+        return "…"
+    if isinstance(data, dict):
+        out = {}
+        for key, value in list(data.items())[:30]:
+            if _SECRET_KEY_RE.search(str(key)):
+                out[key] = "••••"
+            else:
+                out[key] = redact_sample(value, secrets, _depth + 1)
+        if len(data) > 30:
+            out["…"] = f"({len(data) - 30} فیلد دیگر)"
+        return out
+    if isinstance(data, list):
+        out = [redact_sample(v, secrets, _depth + 1) for v in data[:5]]
+        if len(data) > 5:
+            out.append(f"… ({len(data) - 5} مورد دیگر)")
+        return out
+    if isinstance(data, str):
+        text = redact_text(data, secrets)
+        return text[:160] + ("…" if len(text) > 160 else "")
+    return data
+
+
+def sample_preview_text(data, secrets=(), limit=1800):
+    """Truncated, redacted JSON preview for the mapping step."""
+    try:
+        text = json.dumps(redact_sample(data, secrets),
+                          ensure_ascii=False, indent=1)
+    except (TypeError, ValueError):
+        text = redact_text(str(data), secrets)
+    if len(text) > limit:
+        text = text[:limit] + "\n… (بریده شد)"
+    return text
+
+
+def flatten_json(data, prefix="", out=None, _depth=0):
+    """[(json_path, value)] for every scalar leaf (bounded)."""
+    if out is None:
+        out = []
+    if len(out) >= 600 or _depth > 6:
+        return out
+    if isinstance(data, dict):
+        for key, value in data.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            flatten_json(value, path, out, _depth + 1)
+    elif isinstance(data, list):
+        for idx, value in enumerate(data[:3]):
+            path = f"{prefix}.{idx}" if prefix else str(idx)
+            flatten_json(value, path, out, _depth + 1)
+    elif prefix:
+        out.append((prefix, data))
+    return out
+
+
+_FIELD_PATTERNS = {
+    "subscription_url": ("suburl", "subscriptionurl", "subscriptionlink",
+                         "sublink", "configlink", "sharelink",
+                         "subscription", "link", "url"),
+    "external_id": ("externalid", "configid", "serviceid", "userid",
+                    "useruuid", "uuid", "id"),
+    "used_traffic": ("usedtrafficbytes", "usedbytes", "usedtraffic",
+                     "usedgb", "trafficused", "currentusage", "used",
+                     "usage", "consumed"),
+    "data_limit": ("datalimitbytes", "trafficlimitbytes", "datalimit",
+                   "trafficlimit", "totallimit", "totalgb",
+                   "totaltraffic", "quota", "limit", "total"),
+    "expire": ("expireat", "expiresat", "expiredate", "expirydate",
+               "validuntil", "expiration", "expire", "expiry", "enddate"),
+    "status": ("status", "state", "isactive", "enabled", "active"),
+    "username": ("username", "user", "label", "name", "email"),
+    "balance": ("balancegb", "creditgb", "walletbalance",
+                "remainingcredit", "balance", "credit", "wallet",
+                "remaining"),
+}
+
+
+def _norm_key(path):
+    return re.sub(r"[^a-z0-9]", "", str(path).rsplit(".", 1)[-1].lower())
+
+
+def suggest_response_fields(sample):
+    """{response_field: [candidate json paths, best first]} by
+    scanning a sample response for well-known field names."""
+    leaves = flatten_json(sample)
+    suggestions = {}
+    for field_name, patterns in _FIELD_PATTERNS.items():
+        scored = []
+        for path, value in leaves:
+            key = _norm_key(path)
+            if key not in patterns:
+                continue
+            score = (len(patterns) - patterns.index(key)) * 10
+            score -= path.count(".")  # shallower wins ties
+            if field_name == "subscription_url":
+                if not (isinstance(value, str) and
+                        (value.startswith("http") or
+                         value.startswith("/"))):
+                    score -= 50
+            elif field_name in ("used_traffic", "data_limit", "balance"):
+                if not isinstance(value, (int, float)) or \
+                        isinstance(value, bool):
+                    score -= 50
+            elif field_name == "expire":
+                if not (isinstance(value, (int, float)) or
+                        (isinstance(value, str) and
+                         re.search(r"\d{4}-\d{2}-\d{2}", value))):
+                    score -= 20
+            if score > 0:
+                scored.append((score, path))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        seen, paths = set(), []
+        for _score, path in scored:
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+        if paths:
+            suggestions[field_name] = paths[:5]
+    return suggestions
+
+
+def parse_number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = normalize_digits_pa(str(value)).strip().replace(",", "")
+    m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*(bytes?|kb|mb|gb|b)?",
+                     text, re.IGNORECASE)
+    if not m:
+        return None
+    return float(m.group(1))
+
+
+def detect_unit(value):
+    """Magnitude guess for a traffic number (admin confirms it)."""
+    number = parse_number(value)
+    if number is None or number == 0:
+        return "bytes"
+    number = abs(number)
+    if number >= 10_000_000:
+        return "bytes"
+    if number > 1000:
+        return "mb"
+    return "gb"
+
+
+def guess_unit(path, value):
+    key = _norm_key(path)
+    if "bytes" in key or key.endswith("byte"):
+        return "bytes"
+    if key.endswith("gb") or "gigabyte" in key:
+        return "gb"
+    if key.endswith("mb") or "megabyte" in key:
+        return "mb"
+    if key.endswith("kb"):
+        return "kb"
+    return detect_unit(value)
+
+
+_UNIT_BYTES = {"bytes": 1, "kb": 1024, "mb": 1024 ** 2, "gb": GB}
+
+
+def convert_to_bytes(value, unit="auto", path=""):
+    number = parse_number(value)
+    if number is None or number <= 0:
+        return 0
+    unit = str(unit or "auto").lower()
+    if unit == "auto":
+        unit = guess_unit(path, number) if path else detect_unit(number)
+    return int(number * _UNIT_BYTES.get(unit, 1))
+
+
+def normalize_recipe(recipe):
+    """Canonical copy: login_path alias, defaults, no mutation of the
+    caller's dict. Unknown keys (notes etc.) are preserved."""
+    if not isinstance(recipe, dict):
+        return {}
+    out = json.loads(json.dumps(recipe, ensure_ascii=False))
+    auth = out.get("auth") or {"type": "none"}
+    if isinstance(auth, dict):
+        if auth.get("login_path") and not auth.get("path"):
+            auth["path"] = auth.pop("login_path")
+        auth.setdefault("type", "none")
+        if auth["type"] == "api_key":
+            auth.setdefault("header", "X-API-Key")
+            auth.setdefault("secret_ref", "API_KEY")
+        elif auth["type"] == "query":
+            auth.setdefault("param", "api_key")
+            auth.setdefault("secret_ref", "API_KEY")
+        elif auth["type"] == "bearer":
+            auth.setdefault("secret_ref", "TOKEN")
+        out["auth"] = auth
+    out.setdefault("endpoints", {})
+    out.setdefault("response", {})
+    out.setdefault("units", {})
+    return out
+
+
+def _placeholders_in(obj):
+    found = set()
+    if isinstance(obj, str):
+        found.update(re.findall(r"\{(\w+)\}", obj))
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            found |= _placeholders_in(str(key))
+            found |= _placeholders_in(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            found |= _placeholders_in(value)
+    return found
+
+
+def validate_recipe(recipe, require_base=True):
+    """List of Persian problems (empty = valid). Only the create
+    endpoint is mandatory; every other endpoint is skippable."""
     problems = []
     if not isinstance(recipe, dict):
-        return ["recipe must be a JSON object"]
-    for key in RECIPE_REQUIRED:
-        if not recipe.get(key):
-            problems.append(f"missing '{key}'")
-    endpoints = recipe.get("endpoints") or {}
-    for action in ("create", "get"):
-        if action not in endpoints:
-            problems.append(f"endpoints.{action} is required")
+        return ["دستور پنل باید یک آبجکت JSON باشد"]
+    if require_base and not recipe.get("base_url"):
+        problems.append("آدرس پایه پنل (base_url) لازم است")
+    endpoints = recipe.get("endpoints")
+    if not isinstance(endpoints, dict) or not endpoints:
+        problems.append("بخش endpoints لازم است")
+        endpoints = {}
+    if "create" not in endpoints:
+        problems.append("اندپوینت ساخت کانفیگ (create) اجباری است")
     for action, spec in endpoints.items():
         if not isinstance(spec, dict) or not spec.get("path"):
-            problems.append(f"endpoints.{action}.path is required")
-        method = str(spec.get("method", "GET")).upper() if isinstance(spec, dict) else ""
+            problems.append(f"مسیر اندپوینت {action} لازم است")
+            continue
+        method = str(spec.get("method", "GET")).upper()
         if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
-            problems.append(f"endpoints.{action}.method invalid: {method}")
+            problems.append(f"روش اندپوینت {action} معتبر نیست: {method}")
+        path = str(spec["path"])
+        if not (path.startswith("/") or path.startswith("http")):
+            problems.append(f"مسیر اندپوینت {action} باید با / شروع شود")
+        if spec.get("body_type") not in (None, "json", "form"):
+            problems.append(f"نوع بدنه اندپوینت {action} معتبر نیست")
+        unknown = _placeholders_in(spec) - RECIPE_PLACEHOLDERS
+        if unknown:
+            problems.append(
+                f"جای‌نگهدار ناشناخته در {action}: " +
+                "، ".join("{%s}" % name for name in sorted(unknown)))
     auth = recipe.get("auth") or {"type": "none"}
-    if auth.get("type") not in ("none", "bearer", "api_key", "basic", "login"):
-        problems.append(f"auth.type invalid: {auth.get('type')}")
-    if auth.get("type") == "login" and not (auth.get("path") and auth.get("token_path")):
-        problems.append("auth login needs path + token_path")
+    if not isinstance(auth, dict) or \
+            auth.get("type") not in AUTH_TYPES_FA:
+        problems.append(f"نوع احراز هویت معتبر نیست: "
+                        f"{(auth or {}).get('type')}")
+    elif auth["type"] == "api_key" and not re.fullmatch(
+            r"[A-Za-z0-9\-_]+", str(auth.get("header") or "X-API-Key")):
+        problems.append("نام هدر کلید API معتبر نیست")
+    elif auth["type"] == "query" and not re.fullmatch(
+            r"[A-Za-z0-9_\-]+", str(auth.get("param") or "api_key")):
+        problems.append("نام پارامتر query معتبر نیست")
+    elif auth["type"] == "login" and not (
+            (auth.get("path") or auth.get("login_path")) and
+            auth.get("token_path")):
+        problems.append("احراز هویت لاگین به مسیر لاگین و مسیر توکن "
+                        "(token_path) نیاز دارد")
+    response = recipe.get("response") or {}
+    if not isinstance(response, dict) or any(
+            not isinstance(v, str) for v in response.values()):
+        problems.append("نگاشت پاسخ (response) باید مسیرهای متنی باشد")
+    units = recipe.get("units") or {}
+    if not isinstance(units, dict) or any(
+            str(v).lower() not in UNIT_LABELS_FA for v in units.values()):
+        problems.append("واحد حجم باید bytes/kb/mb/gb/auto باشد")
+    timeout = recipe.get("timeout")
+    if timeout is not None and not (
+            isinstance(timeout, (int, float)) and 1 <= timeout <= 120):
+        problems.append("مهلت اتصال (timeout) باید بین ۱ تا ۱۲۰ ثانیه باشد")
     return problems
 
 
-class CustomPanelDriver(BaseDriver):
-    """«پنل سفارشی»: any HTTP-API panel described by a recipe.
+_SECRET_VALUE_KEYS = {"token", "password", "passwd", "secret", "api_key",
+                      "apikey", "authorization", "username_value"}
 
-    Recipe sketch (full examples in examples/):
-      {"base_url": "https://panel.example.com",
-       "auth": {"type": "bearer", "secret_ref": "TOKEN"},
-       "endpoints": {
-         "create": {"method": "POST", "path": "/api/users",
-                    "body": {"username": "{username}",
-                             "data_limit": "{data_limit_bytes}",
-                             "expire": "{expire_ts}"}},
-         "get":    {"method": "GET", "path": "/api/users/{username}"},
-         "modify": {"method": "PUT", "path": "/api/users/{username}",
-                    "body": {"data_limit": "{data_limit_bytes}",
-                             "expire": "{expire_ts}", "enabled": "{enable}"}},
-         "delete": {"method": "DELETE", "path": "/api/users/{username}"},
-         "test":   {"method": "GET", "path": "/api/health"}},
-       "response": {"subscription_url": "data.subscription_url",
-                    "used_traffic": "data.used_traffic",
-                    "data_limit": "data.data_limit",
-                    "expire": "data.expire", "status": "data.status",
-                    "external_id": "data.id"}}
-    Secrets are referenced by env name via auth.secret_ref and read
-    from PANEL_<REF>_<SECRET_REF>; never stored in the recipe.
-    """
+
+def _strip_secrets(obj, removed):
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            if str(key).lower() in _SECRET_VALUE_KEYS and \
+                    isinstance(value, str) and value:
+                removed.append(str(key))
+                continue
+            out[key] = _strip_secrets(value, removed)
+        return out
+    if isinstance(obj, list):
+        return [_strip_secrets(v, removed) for v in obj]
+    return obj
+
+
+def export_recipe(recipe, name="", base_url=""):
+    """Recipe JSON safe to share: structure only, never secrets."""
+    out = normalize_recipe(recipe)
+    removed = []
+    out = _strip_secrets(out, removed)
+    out.pop("_note", None)
+    out.pop("_comment", None)
+    out["version"] = 2
+    if name:
+        out["name"] = name
+    if base_url:
+        out["base_url"] = base_url
+    return out
+
+
+def parse_recipe_import(text):
+    """Imported recipe text -> (recipe, warnings_fa). Secret values
+    found in the file are stripped (they belong in the bot, masked),
+    never stored from an import."""
+    try:
+        data = json.loads(str(text or "").strip())
+    except ValueError:
+        raise PanelError("متن واردشده JSON معتبر نیست؛ دستور را کامل "
+                         "بفرستید (از { تا }).")
+    if isinstance(data, dict):
+        for wrapper in ("recipe", "panel", "custom_panel"):
+            if isinstance(data.get(wrapper), dict) and \
+                    "endpoints" in data[wrapper]:
+                merged = dict(data[wrapper])
+                for key in ("name", "base_url"):
+                    if data.get(key) and not merged.get(key):
+                        merged[key] = data[key]
+                data = merged
+                break
+    if not isinstance(data, dict):
+        raise PanelError("دستور پنل باید یک آبجکت JSON باشد.")
+    removed = []
+    data = _strip_secrets(data, removed)
+    recipe = normalize_recipe(data)
+    problems = validate_recipe(recipe, require_base=False)
+    if problems:
+        raise PanelError("دستور نامعتبر است: " + "؛ ".join(problems))
+    warnings = []
+    if removed:
+        warnings.append("مقادیر محرمانه داخل فایل حذف شدند و ذخیره "
+                        "نشدند؛ کلید/رمز را در قدم بعدی داخل ربات "
+                        "وارد کنید.")
+    return recipe, warnings
+
+
+def _generic_endpoints():
+    endpoints = {}
+    for action, _label, _req, method, path in ENDPOINT_ACTIONS:
+        spec = {"method": method, "path": path}
+        if action in DEFAULT_ENDPOINT_BODIES:
+            spec["body"] = dict(DEFAULT_ENDPOINT_BODIES[action])
+        endpoints[action] = spec
+    endpoints["modify"] = {"method": "PUT", "path": "/api/users/{username}",
+                           "body": dict(DEFAULT_ENDPOINT_BODIES["modify"])}
+    endpoints["revoke"] = {"method": "POST",
+                           "path": "/api/users/{username}/revoke"}
+    return endpoints
+
+
+def _generic_response():
+    return {"subscription_url": "data.subscription_url",
+            "external_id": "data.id", "used_traffic": "data.used_traffic",
+            "data_limit": "data.data_limit", "expire": "data.expire",
+            "status": "data.status", "username": "data.username",
+            "balance": "data.balance"}
+
+
+def _preset(label, auth, note):
+    return {"label": label, "note": note,
+            "recipe": {"version": 2, "base_url": "", "auth": auth,
+                       "endpoints": _generic_endpoints(),
+                       "response": _generic_response(),
+                       "units": {"used_traffic": "auto",
+                                 "data_limit": "auto", "balance": "gb"}}}
+
+
+_UNDOCUMENTED_NOTE = (
+    "API عمومی این پنل به‌طور کامل مستند نشده است؛ این قالب نقطه شروع "
+    "است. مسیرها و فیلدها را با مستندات نسخه پنل خودتان تطبیق دهید و "
+    "قبل از فروش، تست اتصال و یک ساخت آزمایشی بگیرید.")
+
+CUSTOM_PRESETS = {
+    "generic-rest": _preset(
+        "REST عمومی (Bearer)", {"type": "bearer", "secret_ref": "TOKEN"},
+        "قالب عمومی REST: فقط آدرس پایه و توکن را بدهید و مسیرها را "
+        "با API پنلتان تطبیق دهید."),
+    "generic-api-key": _preset(
+        "REST عمومی (کلید در هدر)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        "قالب عمومی با کلید API در هدر X-API-Key."),
+    "generic-query": _preset(
+        "REST عمومی (کلید در آدرس)",
+        {"type": "query", "param": "api_key", "secret_ref": "API_KEY"},
+        "قالب عمومی با کلید API به‌صورت پارامتر آدرس (?api_key=...)."),
+    "generic-basic": _preset(
+        "REST عمومی (یوزر/پسورد)", {"type": "basic"},
+        "قالب عمومی با نام کاربری و رمز (Basic Auth)."),
+    "generic-login": _preset(
+        "REST عمومی (لاگین + توکن)",
+        {"type": "login", "path": "/api/login", "token_path": "data.token",
+         "username_ref": "USERNAME", "password_ref": "PASSWORD"},
+        "اول لاگین می‌کند، توکن را از پاسخ می‌خواند و بعد با Bearer "
+        "درخواست می‌فرستد."),
+    "rebecca": _preset(
+        "ربکا (Rebecca)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+    "guard": _preset(
+        "گارد (Guard)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+    "hmpanel": _preset(
+        "اچ‌ام‌پنل (HMPanel)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+    "nx-panel": _preset(
+        "ان‌ایکس‌پنل (NX-Panel)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+    "s-ui": _preset(
+        "اس‌یوآی (S-UI)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+    "jovadpanel": _preset(
+        "جوادپنل (JovadPanel)",
+        {"type": "api_key", "header": "X-API-Key", "secret_ref": "API_KEY"},
+        _UNDOCUMENTED_NOTE),
+}
+
+
+def preset_recipe(key):
+    """Deep copy of a preset recipe (admin then only pastes base+key
+    and adjusts endpoints/mapping in the wizard)."""
+    preset = CUSTOM_PRESETS.get(key)
+    if not preset:
+        return None
+    recipe = json.loads(json.dumps(preset["recipe"], ensure_ascii=False))
+    recipe["preset"] = key
+    return recipe
+
+
+class CustomPanelDriver(BaseDriver):
+    """«پنل سفارشی»: any HTTP-API panel described by a recipe, built
+    in the bot admin wizard (or imported JSON). Implements the full
+    driver interface — create/get-usage/renew/delete/reset/test/
+    balance — so shop plans, custom volume, renewal, the service
+    card, health checks and broken-panel blocking all work exactly
+    like a built-in panel."""
     type = "custom"
 
     def __init__(self, cfg, transport=None):
         super().__init__(cfg, transport)
-        self.recipe = cfg.recipe or {}
+        self.recipe = normalize_recipe(cfg.recipe or {})
+        if not self.recipe.get("base_url") and cfg.base_url:
+            self.recipe["base_url"] = cfg.base_url
         problems = validate_recipe(self.recipe)
         if problems:
-            raise PanelError("invalid custom panel recipe: " + "; ".join(problems))
-        self.base = str(self.recipe.get("base_url") or cfg.base_url).rstrip("/")
-        assert_public_url(self.base, allow_lan=cfg.allow_lan or
-                          bool(self.recipe.get("allow_lan")))
+            raise PanelError("دستور پنل سفارشی نامعتبر است: " +
+                             "؛ ".join(problems))
+        self.base = normalize_panel_base_url(
+            str(self.recipe.get("base_url") or cfg.base_url or ""))
+        self.allow_lan = bool(cfg.allow_lan or
+                              self.recipe.get("allow_lan"))
+        cfg.allow_lan = self.allow_lan  # transport redirect guard
+        assert_public_url(self.base, allow_lan=self.allow_lan)
+        timeout = self.recipe.get("timeout") or 30
+        self.timeout = max(3, min(60, int(timeout)))
         self._login_token = None
+        self.last_credit_gb = None
 
-    def _auth_headers(self):
+    # -- auth ---------------------------------------------------------
+    def _secret_values(self):
+        values = [self.cfg.secret(kind) for kind in
+                  ("TOKEN", "API_KEY", "PASSWORD")]
+        if self._login_token:
+            values.append(self._login_token)
+        return [v for v in values if v]
+
+    def _auth(self):
+        """(headers, query_params) for the recipe's auth type."""
         auth = self.recipe.get("auth") or {"type": "none"}
         kind = auth.get("type", "none")
-        secret_name = auth.get("secret_ref", "TOKEN")
-        secret = self.cfg.secret(secret_name)
         if kind == "none":
-            return {}
-        if kind == "bearer":
-            if not secret:
-                raise PanelError(f"custom panel secret PANEL_*_{secret_name} not set")
-            return {"Authorization": f"Bearer {secret}"}
-        if kind == "api_key":
-            if not secret:
-                raise PanelError(f"custom panel secret PANEL_*_{secret_name} not set")
-            return {auth.get("header", "X-API-Key"): secret}
+            return {}, {}
         if kind == "basic":
             user = self.cfg.secret("USERNAME")
-            raw = f"{user}:{self.cfg.secret('PASSWORD')}".encode()
-            return {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+            password = self.cfg.secret("PASSWORD")
+            if not user and not password:
+                raise PanelError(
+                    "نام کاربری/رمز این پنل تنظیم نشده است؛ از مدیریت "
+                    "← پنل‌ها ← ویرایش با ویزارد وارد کنید.")
+            raw = f"{user}:{password}".encode()
+            return {"Authorization":
+                    "Basic " + base64.b64encode(raw).decode()}, {}
         if kind == "login":
             if not self._login_token:
-                body = render_template(auth.get("body") or {
-                    "username": "{panel_username}", "password": "{panel_password}"},
+                body = render_body_template(auth.get("body") or {
+                    "username": "{panel_username}",
+                    "password": "{panel_password}"},
                     {"panel_username": self.cfg.secret("USERNAME"),
                      "panel_password": self.cfg.secret("PASSWORD")})
+                path = auth.get("path") or auth.get("login_path")
                 status, resp, _ = self.http(
-                    str(auth.get("method", "POST")).upper(), auth["path"],
-                    json_body=body if auth.get("body_type") != "form" else None,
-                    form_body=body if auth.get("body_type") == "form" else None)
-                token = json_path(resp, auth["token_path"])
-                if status != 200 or not token:
-                    raise PanelError(f"custom panel login failed (HTTP {status})")
-                self._login_token = token
+                    str(auth.get("method", "POST")).upper(), path,
+                    json_body=body if auth.get("body_type") != "form"
+                    else None,
+                    form_body=body if auth.get("body_type") == "form"
+                    else None)
+                token = json_path(resp, auth.get("token_path", ""))
+                if status not in (200, 201) or not token:
+                    raise PanelError(
+                        self._fail_text("لاگین پنل", status, resp))
+                self._login_token = str(token)
             header = auth.get("header", "Authorization")
             prefix = auth.get("prefix", "Bearer ")
-            return {header: f"{prefix}{self._login_token}"}
-        raise PanelError(f"unknown auth type {kind}")
+            return {header: f"{prefix}{self._login_token}"}, {}
+        secret_name = auth.get("secret_ref") or \
+            ("TOKEN" if kind == "bearer" else "API_KEY")
+        secret = clean_secret_input(self.cfg.secret(secret_name),
+                                    strip_internal=True)
+        if not secret:
+            raise PanelError(
+                "کلید/توکن این پنل تنظیم نشده است؛ از مدیریت ← پنل‌ها "
+                "← ویرایش با ویزارد وارد کنید (ماسک‌شده ذخیره می‌شود).")
+        if kind == "bearer":
+            prefix = auth.get("prefix", "Bearer ")
+            return {"Authorization": f"{prefix}{secret}"}, {}
+        if kind == "api_key":
+            return {auth.get("header", "X-API-Key"): secret}, {}
+        if kind == "query":
+            return {}, {auth.get("param", "api_key"): secret}
+        raise PanelError(f"نوع احراز هویت ناشناخته: {kind}")
 
     def _variables(self, username="", gb=0, days=0, note="",
                    data_limit_bytes=None, expire_ts=None, enable=True,
-                   external_id=""):
+                   external_id="", devices=1):
+        limit = int(data_limit_bytes if data_limit_bytes is not None
+                    else float(gb or 0) * GB)
+        expire = int(expire_ts if expire_ts is not None
+                     else now_ts() + int(days or 0) * DAY)
+        remaining_days = max(
+            0, int(round((expire - now_ts()) / DAY))) if expire else \
+            int(days or 0)
         return {
-            "username": username, "external_id": external_id,
-            "gb": gb, "days": days, "note": note,
-            "data_limit_bytes": int(data_limit_bytes if data_limit_bytes is not None
-                                    else gb * GB),
-            "expire_ts": int(expire_ts if expire_ts is not None
-                             else now_ts() + int(days) * DAY),
-            "expire_iso": iso(expire_ts if expire_ts is not None
-                              else now_ts() + int(days) * DAY),
-            "enable": bool(enable),
+            "username": username, "label": username,
+            "id": external_id or username, "external_id": external_id,
+            "gb": float(gb) if gb else round(limit / GB, 4),
+            "days": int(days) if days else remaining_days,
+            "expire_days": remaining_days,
+            "note": note, "devices": int(devices or 1),
+            "data_limit_bytes": limit,
+            "data_limit_mb": round(limit / (1024 ** 2), 2),
+            "data_limit_gb": round(limit / GB, 4),
+            "expire_ts": expire, "expire_iso": iso(expire),
+            "enable": bool(enable), "enabled": bool(enable),
             "group_ids": self.cfg.options.get("group_ids", []),
             "service_ids": self.cfg.options.get("service_ids", []),
             "inbound_ids": self.cfg.options.get("inbound_ids", []),
             "squad_uuids": self.cfg.options.get("squad_uuids", []),
         }
 
+    def _spec(self, action):
+        endpoints = self.recipe.get("endpoints") or {}
+        spec = endpoints.get(action)
+        if spec is None and action in ("renew", "modify"):
+            spec = endpoints.get("modify" if action == "renew"
+                                 else "renew")
+        return spec
+
+    def has_endpoint(self, action):
+        return self._spec(action) is not None
+
     def _endpoint(self, action, variables):
-        spec = (self.recipe.get("endpoints") or {}).get(action)
+        spec = self._spec(action)
         if not spec:
-            raise PanelError(f"custom recipe has no '{action}' endpoint")
+            label = ENDPOINT_LABELS_FA.get(action, action)
+            raise PanelError(
+                f"برای این پنل اندپوینت «{label}» تعریف نشده است؛ از "
+                f"ویزارد پنل سفارشی اضافه‌اش کنید.")
         method = str(spec.get("method", "GET")).upper()
-        path = render_template(spec["path"], variables)
-        body = render_template(spec["body"], variables) if spec.get("body") else None
+        # Path placeholders are URL-quoted: a username/id can never
+        # break out of its path segment or inject a query string.
+        path = re.sub(
+            r"\{(\w+)\}",
+            lambda m: urllib.parse.quote(
+                str(variables.get(m.group(1), m.group(0))), safe=""),
+            str(spec["path"]))
+        if path.startswith("http"):
+            assert_public_url(path, allow_lan=self.allow_lan)
+        headers, query = self._auth()
+        for key, value in (spec.get("query") or {}).items():
+            query[str(key)] = render_template(value, variables)
+        if query:
+            sep = "&" if "?" in path else "?"
+            path = path + sep + urllib.parse.urlencode(query)
+        body = render_body_template(spec.get("body"), variables) \
+            if spec.get("body") is not None else None
         status, resp, _ = self.http(
-            method, path, headers=self._auth_headers(),
+            method, path, headers=headers,
             json_body=body if spec.get("body_type") != "form" else None,
             form_body=body if spec.get("body_type") == "form" else None)
         return status, resp
 
+    def _server_snippet(self, resp):
+        if isinstance(resp, dict):
+            for key in ("message", "detail", "error", "msg", "title"):
+                value = resp.get(key)
+                if isinstance(value, str) and value.strip():
+                    return redact_text(value.strip(),
+                                       self._secret_values())[:200]
+                if isinstance(value, dict):
+                    inner = self._server_snippet(value)
+                    if inner:
+                        return inner
+        if isinstance(resp, str) and resp.strip() and \
+                not resp.lstrip().startswith("<"):
+            return redact_text(resp.strip(), self._secret_values())[:200]
+        return ""
+
+    def _fail_text(self, what, status, resp):
+        text = f"{what} ناموفق بود. " + http_error_fa(status, resp, "پنل")
+        snippet = self._server_snippet(resp)
+        if snippet and snippet not in text:
+            text += f" پیام سرور: {snippet}"
+        return redact_text(text, self._secret_values())
+
     def _info(self, resp, username=""):
         mapping = self.recipe.get("response") or {}
+        units = self.recipe.get("units") or {}
+
         def pick(key, *fallbacks):
             value = json_path(resp, mapping.get(key, ""))
             if value is None:
@@ -2087,106 +3231,267 @@ class CustomPanelDriver(BaseDriver):
                     if value is not None:
                         break
             return value
+
+        external_id = str(pick("external_id", "id", "uuid", "data.id",
+                               "data.uuid") or "")
+        sub_url = str(pick("subscription_url", "subscription_url",
+                           "subscriptionUrl", "sub_url", "subUrl",
+                           "data.subscription_url", "data.sub_url") or "")
+        template = mapping.get("subscription_url_template")
+        if not sub_url and template:
+            sub_url = render_template(str(template), {
+                "username": username, "label": username,
+                "id": external_id, "external_id": external_id})
+        used_raw = pick("used_traffic", "used_traffic", "usedTrafficBytes",
+                        "data.used_traffic")
+        limit_raw = pick("data_limit", "data_limit", "trafficLimitBytes",
+                         "data.data_limit")
         return ServiceInfo(
-            username=pick("username", "username", "data.username") or username,
-            external_id=str(pick("external_id", "id", "uuid", "data.id") or ""),
-            sub_url=self.abs_url(str(pick(
-                "subscription_url", "subscription_url", "subscriptionUrl",
-                "data.subscription_url") or "")),
-            used_bytes=int(pick("used_traffic", "used_traffic",
-                                "usedTrafficBytes", "data.used_traffic") or 0),
-            limit_bytes=int(pick("data_limit", "data_limit",
-                                 "trafficLimitBytes", "data.data_limit") or 0),
-            expire_ts=parse_expire(pick("expire", "expire", "expireAt",
-                                        "expire_date", "data.expire")),
+            username=str(pick("username", "username", "data.username")
+                         or username),
+            external_id=external_id,
+            sub_url=self.abs_url(sub_url),
+            used_bytes=convert_to_bytes(
+                used_raw, units.get("used_traffic", "auto"),
+                mapping.get("used_traffic", "")),
+            limit_bytes=convert_to_bytes(
+                limit_raw, units.get("data_limit", "auto"),
+                mapping.get("data_limit", "")),
+            expire_ts=parse_expire(pick(
+                "expire", "expire", "expireAt", "expiresAt", "expire_date",
+                "data.expire")),
             status=_status(pick("status", "status", "data.status")),
             raw=resp if isinstance(resp, dict) else {})
 
+    def _balance_from(self, resp):
+        mapping = self.recipe.get("response") or {}
+        path = mapping.get("balance", "")
+        if not path:
+            return None
+        value = parse_number(json_path(resp, path))
+        if value is None:
+            return None
+        unit = str((self.recipe.get("units") or {}).get(
+            "balance", "gb")).lower()
+        if unit in _UNIT_BYTES and unit != "gb":
+            value = convert_to_bytes(value, unit, path) / GB
+        self.last_credit_gb = float(value)
+        return float(value)
+
+    # -- interface ------------------------------------------------------
     def test_connection(self):
         try:
-            if (self.recipe.get("endpoints") or {}).get("test"):
-                status, _ = self._endpoint("test", self._variables())
-                return (200 <= status < 300), f"HTTP {status}"
-            self.get_service("__healthcheck_nonexistent__")
-            return True, "ok"
+            for action in ("test", "balance", "list"):
+                if self.has_endpoint(action):
+                    status, resp = self._endpoint(
+                        action, self._variables())
+                    if 200 <= status < 300 and \
+                            isinstance(resp, (dict, list)):
+                        balance = self._balance_from(resp)
+                        detail = "اتصال به پنل برقرار است."
+                        if balance is not None:
+                            detail += f" موجودی/اعتبار: {balance:g} گیگ."
+                        return True, detail
+                    # 200 + HTML is a login/web page, not the API.
+                    return False, self._fail_text("تست اتصال", status, resp)
+            if self.has_endpoint("get"):
+                probe = "__healthcheck_nonexistent__"
+                status, resp = self._endpoint(
+                    "get", self._variables(probe))
+                if status == 200 and isinstance(resp, (dict, list)):
+                    return True, "اتصال به پنل برقرار است."
+                if status == 404 and self._not_found_is_user(resp, probe):
+                    return True, "اتصال به پنل برقرار است."
+                return False, self._fail_text("تست اتصال", status, resp)
+            return False, ("برای این پنل اندپوینت تست/موجودی تعریف نشده "
+                           "است؛ از ویزارد یکی اضافه کنید تا اتصال قابل "
+                           "بررسی باشد.")
         except PanelError as e:
-            return False, str(e)
+            return False, redact_text(str(e), self._secret_values())
 
-    def create_service(self, username, gb, days, note=""):
+    def balance(self):
+        """(balance_gb|None, raw_response) via balance/test endpoint."""
+        for action in ("balance", "test"):
+            if self.has_endpoint(action):
+                status, resp = self._endpoint(action, self._variables())
+                if 200 <= status < 300:
+                    return self._balance_from(resp), resp
+                raise PanelError(self._fail_text(
+                    "خواندن موجودی پنل", status, resp))
+        return None, {}
+
+    def account_summary(self):
+        balance, _resp = self.balance()
+        return {"balance_gb": balance, "credit_gb": balance}
+
+    def check_credit(self, gb):
+        """(ok, Persian message). Unknown balance never blocks a sale
+        the panel itself might accept; a readable shortfall does."""
+        mapping = self.recipe.get("response") or {}
+        if not mapping.get("balance") or not (
+                self.has_endpoint("balance") or self.has_endpoint("test")):
+            return True, ""
+        try:
+            balance, _resp = self.balance()
+        except Exception:
+            return True, ""
+        if balance is None:
+            return True, ""
+        if balance + 1e-9 < float(gb or 0):
+            return False, (f"اعتبار این پنل کافی نیست: موجودی "
+                           f"{balance:g} گیگ، نیاز {float(gb):g} گیگ. "
+                           f"مبلغی از مشتری کم نشد.")
+        return True, ""
+
+    def sample_response(self, action="test"):
+        """(status, raw) for the wizard mapping step — caller redacts
+        before display. Only read-only endpoints are sampled."""
+        if action not in ("test", "balance", "list", "get"):
+            raise PanelError("نمونه فقط از اندپوینت‌های خواندنی گرفته "
+                             "می‌شود.")
+        variables = self._variables("__healthcheck_nonexistent__")
+        return self._endpoint(action, variables)
+
+    def create_service(self, username, gb, days, note="", devices=1,
+                       **_ignored):
         status, resp = self._endpoint(
-            "create", self._variables(username, gb, days, note))
+            "create", self._variables(username, gb, days, note,
+                                      devices=devices))
         if status not in (200, 201) or not isinstance(resp, (dict, list)):
-            raise PanelError(f"custom panel create failed (HTTP {status}): {str(resp)[:200]}")
-        return self._info(resp, username)
+            raise PanelError(self._fail_text("ساخت کانفیگ", status, resp))
+        info = self._info(resp, username)
+        if not info.sub_url and self.has_endpoint("get"):
+            # Some APIs return only an id on create; the link lives
+            # on the get endpoint.
+            existing = self.get_service(username, info.external_id)
+            if existing and existing.sub_url:
+                return existing
+        if not info.sub_url:
+            raise PanelError(
+                "کانفیگ ساخته شد ولی لینک اشتراک در پاسخ پنل پیدا نشد؛ "
+                "نگاشت «لینک اشتراک» را در ویزارد پنل بررسی کنید و "
+                "دوباره تلاش کنید (سرویس موجود دوباره استفاده می‌شود).")
+        return info
 
     def get_service(self, username, external_id=""):
+        if not self.has_endpoint("get"):
+            return None
         status, resp = self._endpoint(
             "get", self._variables(username, external_id=external_id))
         if status == 404:
             return None
         if status != 200 or not isinstance(resp, (dict, list)):
-            raise PanelError(f"custom panel get failed (HTTP {status})")
+            raise PanelError(self._fail_text(
+                "دریافت وضعیت سرویس", status, resp))
         return self._info(resp, username)
 
-    def modify_service(self, username, external_id="", data_limit_bytes=None,
-                       expire_ts=None, enable=True):
-        status, resp = self._endpoint("modify", self._variables(
-            username, data_limit_bytes=data_limit_bytes, expire_ts=expire_ts,
-            enable=enable, external_id=external_id))
-        if status not in (200, 201) or not isinstance(resp, (dict, list)):
-            raise PanelError(f"custom panel modify failed (HTTP {status}): {str(resp)[:200]}")
-        info = self._info(resp, username)
-        if not info.sub_url:
+    def modify_service(self, username, external_id="",
+                       data_limit_bytes=None, expire_ts=None, enable=True):
+        if not (self.has_endpoint("renew") or self.has_endpoint("modify")):
+            raise PanelError(
+                "برای این پنل اندپوینت تمدید/تغییر تعریف نشده است؛ از "
+                "ویزارد پنل سفارشی اضافه‌اش کنید.")
+        status, resp = self._endpoint("renew", self._variables(
+            username, data_limit_bytes=data_limit_bytes,
+            expire_ts=expire_ts, enable=enable, external_id=external_id))
+        if status not in (200, 201, 204) or \
+                not isinstance(resp, (dict, list)):
+            raise PanelError(self._fail_text(
+                "تمدید/تغییر سرویس", status, resp))
+        info = self._info(resp, username) if resp else None
+        if info is None or not info.sub_url:
             existing = self.get_service(username, external_id)
             if existing:
                 return existing
-        return info
+        return info or ServiceInfo(username=username,
+                                   external_id=external_id)
 
     def delete_service(self, username, external_id=""):
-        if not (self.recipe.get("endpoints") or {}).get("delete"):
+        if not self.has_endpoint("delete"):
             return self.modify_service(username, external_id, enable=False)
-        status, _ = self._endpoint(
+        status, resp = self._endpoint(
             "delete", self._variables(username, external_id=external_id))
-        if status not in (200, 204, 404):
-            raise PanelError(f"custom panel delete failed (HTTP {status})")
+        if status not in (200, 201, 204, 404):
+            raise PanelError(self._fail_text("حذف سرویس", status, resp))
         return True
 
     def reset_usage(self, username, external_id=""):
-        if not (self.recipe.get("endpoints") or {}).get("reset"):
-            raise PanelError("custom recipe has no 'reset' endpoint")
+        if not self.has_endpoint("reset"):
+            raise PanelError("ریست مصرف برای این پنل تعریف نشده است؛ "
+                             "اندپوینت reset را در ویزارد اضافه کنید.")
         status, resp = self._endpoint(
             "reset", self._variables(username, external_id=external_id))
-        if status != 200:
-            raise PanelError(f"custom panel reset failed (HTTP {status})")
+        if status not in (200, 201, 204):
+            raise PanelError(self._fail_text("ریست مصرف", status, resp))
         return self.get_service(username, external_id)
 
-
-# Panels whose public API is not documented well enough to hard-code
-# honestly are served through the custom-recipe driver with a shipped
-# example recipe (examples/*.json) the admin adapts to their panel.
     def revoke_sub_url(self, username, external_id=""):
-        if not (self.recipe.get("endpoints") or {}).get("revoke"):
-            raise PanelError("custom recipe has no 'revoke' endpoint")
+        if not self.has_endpoint("revoke"):
+            raise PanelError("تغییر لینک اشتراک برای این پنل تعریف نشده "
+                             "است؛ اندپوینت revoke را در ویزارد اضافه "
+                             "کنید.")
         status, resp = self._endpoint(
             "revoke", self._variables(username, external_id=external_id))
         if status not in (200, 201):
-            raise PanelError(f"custom panel revoke failed (HTTP {status})")
+            raise PanelError(self._fail_text(
+                "تغییر لینک اشتراک", status, resp))
         info = self._info(resp, username) if isinstance(resp, (dict, list)) \
             else None
         return info if info and info.sub_url else \
             self.get_service(username, external_id)
 
     def modify_devices(self, username, external_id="", devices=1):
-        if not (self.recipe.get("endpoints") or {}).get("devices"):
-            raise PanelError("custom recipe has no 'devices' endpoint")
-        variables = self._variables(username, external_id=external_id)
-        variables["devices"] = int(devices)
-        status, _ = self._endpoint("devices", variables)
-        if status not in (200, 201):
-            raise PanelError(f"custom panel devices failed (HTTP {status})")
+        if not self.has_endpoint("devices"):
+            raise PanelError("محدودیت دستگاه برای این پنل تعریف نشده "
+                             "است.")
+        status, resp = self._endpoint(
+            "devices", self._variables(username, external_id=external_id,
+                                       devices=devices))
+        if status not in (200, 201, 204):
+            raise PanelError(self._fail_text(
+                "تغییر تعداد دستگاه", status, resp))
         return True
 
+    def list_services(self):
+        if not self.has_endpoint("list"):
+            raise PanelError("اندپوینت فهرست برای این پنل تعریف نشده است.")
+        status, resp = self._endpoint("list", self._variables())
+        if status != 200 or not isinstance(resp, (dict, list)):
+            raise PanelError(self._fail_text(
+                "دریافت فهرست کانفیگ‌ها", status, resp))
+        mapping = self.recipe.get("response") or {}
+        items = json_path(resp, mapping.get("list", ""))
+        if not isinstance(items, list):
+            items = resp if isinstance(resp, list) else None
+        if items is None and isinstance(resp, dict):
+            for value in resp.values():
+                if isinstance(value, list):
+                    items = value
+                    break
+        return [self._info(item) for item in (items or [])
+                if isinstance(item, dict)]
 
+    def create_delete_test(self):
+        """Explicit admin-confirmed live test: create a 1GB/1day
+        config, then delete it (may spend panel credit). Returns
+        (ok, Persian detail) — the subscription link is never shown."""
+        username = f"mb_test_{uuidlib.uuid4().hex[:8]}"
+        info = self.create_service(username, 1, 1, note="mashtibot test")
+        detail = (f"کانفیگ آزمایشی «{username}» ساخته شد و لینک اشتراک "
+                  f"دریافت شد.")
+        if self.has_endpoint("delete"):
+            self.delete_service(username, info.external_id)
+            detail += " سپس حذف شد."
+        else:
+            detail += (" اندپوینت حذف تعریف نشده، پس کانفیگ آزمایشی "
+                       "روی پنل باقی ماند؛ دستی حذفش کنید.")
+        return True, detail
+
+
+# Panels whose public API is not documented well enough to hard-code
+# honestly are served through the custom-recipe driver; the wizard
+# presets (CUSTOM_PRESETS) and examples/*.json are starting points
+# the admin adapts to their panel version.
 RECIPE_PANEL_TYPES = {"rebecca", "guard", "guardcore", "hmpanel",
                       "nx-panel", "nxpanel", "s-ui", "sui", "jovadpanel",
                       "jovad"}
@@ -2198,7 +3503,7 @@ class ManualStockDriver(BaseDriver):
     type = "manual"
 
     def test_connection(self):
-        return True, "manual stock"
+        return True, "manual stock — انبار دستی (بدون اتصال شبکه)"
 
     def create_service(self, username, gb, days, note=""):
         raise PanelError("manual stock is provisioned from inventory, not a panel API")
@@ -2238,7 +3543,7 @@ PANEL_TYPE_LABELS_FA = {
     "hiddify": "هیدیفای",
     "remnawave": "رمناویو (Remnawave)",
     "redox": "ردوکس (Redox)",
-    "custom": "پنل سفارشی (دستور JSON)",
+    "custom": "پنل سفارشی (API دلخواه)",
     "manual": "انبار دستی",
     "rebecca": "ربکا (Rebecca)",
     "guard": "گارد (Guard)",

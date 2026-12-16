@@ -119,6 +119,8 @@ class TestMoneyPaths(BotTestBase):
             (order["id"],))["c"], 1)
 
     def test_wallet_purchase_and_double_tap(self):
+        self.shop.db.run("UPDATE plans SET active=1 WHERE id=?",
+                         (self.plan["id"],))
         self.shop.wallet_change(USER, 500_000, "seed")
         user = self.shop.db.one("SELECT * FROM users WHERE tg_id=?", (USER,))
         nonce = "n1"
@@ -367,6 +369,8 @@ class TestExtras(BotTestBase):
         self.assertFalse(ok)
 
     def test_first_purchase_and_cashback(self):
+        self.shop.db.run("UPDATE plans SET active=1 WHERE id=?",
+                         (self.plan["id"],))
         self.shop.db.set_setting("first_purchase_discount_percent", "10")
         user = self.shop.db.one("SELECT * FROM users WHERE tg_id=?", (USER,))
         self.assertEqual(self.shop.plan_price(user, self.plan),

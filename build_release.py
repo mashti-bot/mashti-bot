@@ -32,6 +32,7 @@ def main():
         for path in files:
             arc = path.relative_to(ROOT)
             assert arc.name != ".env" and arc.suffix not in EXCLUDE_SUFFIXES
+            assert not arc.name.startswith("DEBUG_NOTES")
             z.write(path, arc)
     print(out.name, out.stat().st_size, "bytes")
     with zipfile.ZipFile(out) as z:

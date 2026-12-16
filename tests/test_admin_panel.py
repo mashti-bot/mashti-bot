@@ -332,7 +332,7 @@ class TestMigrationV21(unittest.TestCase):
             db.conn.commit()
             db2 = botmod.DB(path)
             botmod.migrate(db2)
-            self.assertEqual(db2.meta_get("schema_version"), "9")
+            self.assertEqual(db2.meta_get("schema_version"), "12")
             cols = {r[1] for r in db2.conn.execute(
                 "PRAGMA table_info(tenants)")}
             self.assertIn("cached_users", cols)

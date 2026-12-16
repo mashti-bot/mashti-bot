@@ -8,8 +8,8 @@
 
 | نسخه / Version | پشتیبانی امنیتی / Security fixes |
 |---|---|
-| 3.4.x | ✅ |
-| < 3.4 | ❌ لطفاً ارتقا دهید / please upgrade |
+| 3.5.x | ✅ |
+| < 3.5 | ❌ لطفاً ارتقا دهید / please upgrade |
 
 ## English
 Do not disclose vulnerabilities publicly. Report privately to the maintainer, Taha Khosravi, on Telegram: [@Cratebots](https://t.me/Cratebots), with the version, reproduction steps, and impact. Never include real tokens or passwords in a report.

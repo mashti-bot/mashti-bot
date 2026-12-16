@@ -557,7 +557,7 @@ class WebApp:
         if not name or len(name) > 100:
             raise ApiError(400, "نام پلن معتبر نیست.")
         kind = str(pick("kind", "metered") or "metered").lower()
-        if kind not in ("metered", "unlimited", "proxy"):
+        if kind not in botmod.PLAN_KINDS:
             raise ApiError(400, "نوع پلن معتبر نیست.")
         try:
             gb = float(pick("gb", 0) or 0)
