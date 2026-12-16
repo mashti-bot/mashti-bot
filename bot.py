@@ -2043,7 +2043,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.1"
+VERSION = "3.6.2"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -6021,11 +6021,10 @@ class ShopBot:
             return
         try:
             conn = sqlite3.connect(str(path))
-            dest = sqlite3.connect(":memory:")
-            conn.backup(dest)
-            data = dest.serialize() if hasattr(dest, "serialize") \
-                else path.read_bytes()
-            conn.close(); dest.close()
+            try:
+                data = self._db_snapshot_bytes(conn)
+            finally:
+                conn.close()
         except Exception:
             data = path.read_bytes()
         self.tg.send_document_bytes(
@@ -6503,6 +6502,37 @@ class ShopBot:
         self.db.meta_set("last_backup", now_ts())
         self.send_backup()
 
+    @staticmethod
+    def _db_snapshot_bytes(conn, _force_file=False):
+        """Consistent SQLite snapshot bytes via the online backup API.
+
+        Python 3.11+ can serialize an in-memory copy; 3.10 cannot
+        (serialize/deserialize arrived in 3.11), so there the backup
+        lands in a temp file first. Reading the live DB path instead
+        broke on :memory: databases and could capture a torn file."""
+        dest = sqlite3.connect(":memory:")
+        try:
+            conn.backup(dest)
+            if not _force_file and hasattr(dest, "serialize"):
+                return dest.serialize()
+            import tempfile
+            fd, tmp_path = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            try:
+                file_dest = sqlite3.connect(tmp_path)
+                try:
+                    dest.backup(file_dest)
+                finally:
+                    file_dest.close()
+                return Path(tmp_path).read_bytes()
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        finally:
+            dest.close()
+
     def send_backup(self, destination=None, caption=None):
         """DB snapshot to admin DMs and/or the private log group.
 
@@ -6515,11 +6545,7 @@ class ShopBot:
         DM from send_log_document) so a kicked bot never silently
         stops backups. Returns {"dm": n, "group": bool}."""
         # Online backup API: consistent snapshot without stopping the bot.
-        dest = sqlite3.connect(":memory:")
-        self.db.conn.backup(dest)
-        data = dest.serialize() if hasattr(dest, "serialize") else None
-        if data is None:
-            data = Path(self.db.path).read_bytes()
+        data = self._db_snapshot_bytes(self.db.conn)
         stamp = datetime.now().strftime("%Y%m%d-%H%M")
         filename = f"mashti-backup-{stamp}.db"
         caption = caption or "🗄 پشتیبان دیتابیس"

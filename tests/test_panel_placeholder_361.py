@@ -257,5 +257,17 @@ class TestPasarGuard405(unittest.TestCase):
         self.assertNotIn("Authorization", rec.calls[0][2])
 
 
+class TestBackupSnapshotPython310(FreshBotCase):
+    def test_snapshot_bytes_without_serialize(self):
+        # CI python 3.10: serialize() does not exist and the old
+        # fallback read Path(':memory:') -> FileNotFoundError in
+        # send_backup. Force the temp-file path on any version.
+        shop, tg = self.fresh_shop()
+        data = shop._db_snapshot_bytes(shop.db.conn, _force_file=True)
+        self.assertTrue(data.startswith(b"SQLite format 3"))
+        result = shop.send_backup(destination="dm")
+        self.assertIn("dm", result)
+
+
 if __name__ == "__main__":
     unittest.main()
