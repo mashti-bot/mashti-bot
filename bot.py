@@ -262,6 +262,39 @@ def digits_only(text) -> str:
     return re.sub(r"\D", "", normalize_digits(text))
 
 
+def parse_amount(value, kind="number") -> float:
+    """Parse an admin-typed amount with optional Persian/English unit.
+
+    «10 گیگ», «۱۰ گیگابایت», «30 روز», «1 ماه», «50000 تومان»,
+    «50 هزار تومان», «2 دستگاه», «2 دلار» all parse. Before v3.6.3
+    the plan form did float('10 گیگ') and showed the raw English
+    ValueError to the admin (seen live on Hero vpn). Raises
+    ValueError with a Persian message when no number is present."""
+    text = normalize_digits(value).strip().lower()
+    text = text.replace("٬", "").replace(",", "").replace("‌", " ")
+    text = text.replace("٫", ".")
+    mult = 1.0
+    if kind == "gb" and re.search(r"مگ|mb|megabyte", text):
+        mult = 1.0 / 1024
+    elif kind == "days":
+        if re.search(r"ماه|month", text):
+            mult = 30.0
+        elif re.search(r"هفته|week", text):
+            mult = 7.0
+    elif kind == "price":
+        if "میلیون" in text:
+            mult = 1_000_000.0
+        elif "هزار" in text:
+            mult = 1_000.0
+        elif re.search(r"ریال|rial", text):
+            mult = 0.1
+    m = re.search(r"-?\d+(?:\.\d+)?", text)
+    if not m:
+        raise ValueError("عدد معتبر پیدا نشد؛ مثال: 10 گیگ یا 30 روز "
+                         "یا 50000 تومان")
+    return float(m.group(0)) * mult
+
+
 def jalali_date(ts=None) -> str:
     """Gregorian timestamp -> Jalali YYYY/MM/DD (Tehran date, pure math)."""
     dt = datetime.fromtimestamp(
@@ -2043,7 +2076,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.2"
+VERSION = "3.6.3"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -11413,23 +11446,25 @@ class ShopBot:
                 name = parts[0]
                 if len(parts) > 1 and parts[1].lower() in kind_alias:
                     kind = kind_alias[parts[1].lower()]
-                    amount = float(parts[2])
-                    days, price = int(parts[3]), int(parts[4])
+                    amount = parse_amount(parts[2], "gb")
+                    days = int(parse_amount(parts[3], "days"))
+                    price = int(parse_amount(parts[4], "price"))
                     category = parts[5] if len(parts) > 5 and parts[5] else "عمومی"
-                    panel_id = int(parts[6]) if len(parts) > 6 and parts[6] else 1
-                    price_usd = float(parts[7]) if len(parts) > 7 and parts[7] else None
-                    sort = int(parts[8]) if len(parts) > 8 and parts[8] else 0
+                    panel_id = int(parse_amount(parts[6])) if len(parts) > 6 and parts[6] else 1
+                    price_usd = parse_amount(parts[7]) if len(parts) > 7 and parts[7] else None
+                    sort = int(parse_amount(parts[8])) if len(parts) > 8 and parts[8] else 0
                     proto = PLAN_PROTO_ALIASES.get(
                         parts[9].lower()) if len(parts) > 9 and parts[9] \
                         else "both"
                 else:
                     kind = "metered"
-                    amount = float(parts[1])
-                    days, price = int(parts[2]), int(parts[3])
+                    amount = parse_amount(parts[1], "gb")
+                    days = int(parse_amount(parts[2], "days"))
+                    price = int(parse_amount(parts[3], "price"))
                     category = parts[4] if len(parts) > 4 and parts[4] else "عمومی"
-                    panel_id = int(parts[5]) if len(parts) > 5 and parts[5] else 1
-                    price_usd = float(parts[6]) if len(parts) > 6 and parts[6] else None
-                    sort = int(parts[7]) if len(parts) > 7 and parts[7] else 0
+                    panel_id = int(parse_amount(parts[5])) if len(parts) > 5 and parts[5] else 1
+                    price_usd = parse_amount(parts[6]) if len(parts) > 6 and parts[6] else None
+                    sort = int(parse_amount(parts[7])) if len(parts) > 7 and parts[7] else 0
                     # Optional trailing Redox protocol:
                     # ... | ترتیب | xray|wireguard|openvpn|both
                     proto = PLAN_PROTO_ALIASES.get(
@@ -11454,9 +11489,15 @@ class ShopBot:
                 if error:
                     raise ValueError(error)
             except (ValueError, IndexError) as e:
+                msg = str(e)
+                if "could not convert" in msg or \
+                        "invalid literal" in msg or not msg:
+                    msg = ("عددها را درست وارد کنید؛ مثال: "
+                           "پلن ده گیگ | 10 گیگ | 30 روز | "
+                           "50000 تومان")
                 self.tg.send_message(
                     chat_id,
-                    (f"⚠️ {esc(e)}\n" if str(e) else "") +
+                    f"⚠️ {esc(msg)}\n" +
                     "قالب پلن حجمی: نام | گیگ | روز | قیمت | دسته | "
                     "شماره پنل | قیمت دلاری | ترتیب | پروتکل ردوکس "
                     "(both/xray/wireguard/openvpn، اختیاری)\n"
@@ -11501,10 +11542,13 @@ class ShopBot:
                             "پروتکل پلن: both (همه) یا xray یا "
                             "wireguard یا openvpn")
                 elif field_name in ("gb", "price_usd"):
-                    value = float(value) if value not in ("", "-") else None
+                    value = parse_amount(value, "gb") \
+                        if value not in ("", "-") else None
                 elif field_name in ("days", "price", "panel_id",
                                     "sort", "devices"):
-                    value = int(value.replace(",", ""))
+                    value = int(parse_amount(
+                        value, "days" if field_name == "days" else
+                        "price" if field_name == "price" else "number"))
                 if field_name in ("name", "category") and \
                         (not value or len(value) > 40):
                     raise ValueError("نام/دسته معتبر نیست.")

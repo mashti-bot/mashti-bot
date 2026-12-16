@@ -269,5 +269,36 @@ class TestBackupSnapshotPython310(FreshBotCase):
         self.assertIn("dm", result)
 
 
+class TestPlanUnits(FreshBotCase):
+    def test_parse_amount_units(self):
+        self.assertEqual(botmod.parse_amount("10 گیگ", "gb"), 10)
+        self.assertEqual(botmod.parse_amount("۱۰ گیگابایت", "gb"), 10)
+        self.assertAlmostEqual(botmod.parse_amount("512 مگ", "gb"), 0.5)
+        self.assertEqual(botmod.parse_amount("30 روز", "days"), 30)
+        self.assertEqual(botmod.parse_amount("1 ماه", "days"), 30)
+        self.assertEqual(botmod.parse_amount("50000 تومان", "price"),
+                         50000)
+        self.assertEqual(botmod.parse_amount("50 هزار تومان", "price"),
+                         50000)
+        with self.assertRaises(ValueError):
+            botmod.parse_amount("گیگ", "gb")
+
+    def test_plan_add_with_units(self):
+        # Hero vpn live: admin typed «10 گیگ» as the gb field and got
+        # raw "could not convert string to float" back.
+        shop, tg = self.fresh_shop()
+        admin = shop.db.ensure_user(ADMIN)
+        shop.handle_admin_state(
+            ADMIN, admin,
+            "پلن ده گیگ | 10 گیگ | 30 روز | 50 هزار تومان | عمومی | 1",
+            "adm_plan_add", {})
+        plan = shop.db.one(
+            "SELECT * FROM plans WHERE name='پلن ده گیگ'")
+        self.assertIsNotNone(plan, [t for _, t, _ in tg.messages])
+        self.assertEqual(plan["gb"], 10)
+        self.assertEqual(plan["days"], 30)
+        self.assertEqual(plan["price"], 50000)
+
+
 if __name__ == "__main__":
     unittest.main()
