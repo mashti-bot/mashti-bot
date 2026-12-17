@@ -349,5 +349,98 @@ class TestPlanUnits(FreshBotCase):
             ["پلن", "10", "30", "50000", "حجمی", "1"])
 
 
+class TestPlanWizard(FreshBotCase):
+    """«نه ببین بپرسه، چن گیگ، چند روزه، اینارو سوال کنه»
+    (2026-12-17): ➕ پلن جدید asks one question at a time."""
+
+    def wiz_cb(self, shop, data):
+        shop.handle_callback({
+            "id": "1", "from": {"id": ADMIN, "username": "u",
+                                "first_name": "ادمین"},
+            "message": {"message_id": 5, "chat": {"id": ADMIN}},
+            "data": data})
+
+    def wiz_text(self, shop, text):
+        user = shop.db.ensure_user(ADMIN)
+        shop.handle_admin_state(ADMIN, user, text, user["state"],
+                               shop.db.state_data(user))
+
+    def last(self, tg):
+        return tg.messages[-1][1]
+
+    def test_wizard_asks_each_question_and_creates_plan(self):
+        shop, tg = self.fresh_shop()
+        shop.db.ensure_user(ADMIN)
+        self.wiz_cb(shop, "adm_plan_add")
+        self.assertIn("اسم پلن چیه؟", self.last(tg))
+        self.wiz_text(shop, "تانل")
+        self.assertIn("چه نوعیه؟", self.last(tg))
+        self.wiz_cb(shop, "adm_plan_wiz_kind:metered")
+        self.assertIn("چند گیگ؟", self.last(tg))
+        self.wiz_text(shop, "۱۰ گیگ")
+        self.assertIn("چند روزه؟", self.last(tg))
+        self.wiz_text(shop, "۳۰ روز")
+        self.assertIn("قیمتش چند تومان؟", self.last(tg))
+        self.wiz_text(shop, "۶۰ هزار تومان")
+        self.assertIn("روی کدوم پنل", self.last(tg))
+        self.wiz_cb(shop, "adm_plan_wiz_panel:1")
+        self.assertIn("دسته‌بندیش چیه؟", self.last(tg))
+        self.wiz_cb(shop, "adm_plan_wiz_cat_default")
+        self.assertIn("بسازم؟", self.last(tg))
+        self.assertIn("تانل", self.last(tg))
+        self.wiz_cb(shop, "adm_plan_wiz_confirm")
+        plan = shop.db.one("SELECT * FROM plans WHERE name='تانل'")
+        self.assertIsNotNone(plan, [t for _, t, _ in tg.messages])
+        self.assertEqual(plan["kind"], "metered")
+        self.assertEqual(plan["gb"], 10)
+        self.assertEqual(plan["days"], 30)
+        self.assertEqual(plan["price"], 60000)
+        self.assertEqual(plan["category"], "عمومی")
+        self.assertEqual(plan["panel_id"], 1)
+        self.assertTrue(any("ساخته شد" in t for _, t, _ in tg.messages))
+
+    def test_wizard_bad_answer_reasks_same_question(self):
+        shop, tg = self.fresh_shop()
+        shop.db.ensure_user(ADMIN)
+        self.wiz_cb(shop, "adm_plan_add")
+        self.wiz_text(shop, "تانل")
+        self.wiz_cb(shop, "adm_plan_wiz_kind:metered")
+        self.wiz_text(shop, "حجمی")
+        self.assertIn("چند گیگ؟", self.last(tg))
+        self.wiz_text(shop, "لغو")
+        self.assertIsNone(shop.db.one(
+            "SELECT * FROM plans WHERE name='تانل'"))
+        user = shop.db.ensure_user(ADMIN)
+        self.assertEqual(user["state"], "")
+
+    def test_wizard_unlimited_needs_redox_panel(self):
+        shop, tg = self.fresh_shop()
+        shop.db.ensure_user(ADMIN)
+        self.wiz_cb(shop, "adm_plan_add")
+        self.wiz_text(shop, "نامحدود من")
+        self.wiz_cb(shop, "adm_plan_wiz_kind:unlimited")
+        self.assertIn("چند دستگاه؟", self.last(tg))
+        self.wiz_text(shop, "2")
+        self.wiz_text(shop, "30")
+        self.wiz_text(shop, "100000")
+        self.wiz_cb(shop, "adm_plan_wiz_panel:1")
+        self.assertIn("فقط روی پنل ردوکس", self.last(tg))
+        self.assertIn("روی کدوم پنل", self.last(tg))
+        self.wiz_cb(shop, "adm_plan_wiz_cancel")
+        self.assertIsNone(shop.db.one(
+            "SELECT * FROM plans WHERE name='نامحدود من'"))
+
+    def test_wizard_name_step_accepts_pasted_one_line(self):
+        shop, tg = self.fresh_shop()
+        shop.db.ensure_user(ADMIN)
+        self.wiz_cb(shop, "adm_plan_add")
+        self.wiz_text(
+            shop, "تانل | ۱۰ گیگ | حجمی | ۱۰ گیگ | ۳۰ روز | ۶۰۰۰۰ تومان")
+        plan = shop.db.one(
+            "SELECT * FROM plans WHERE name='تانل 10 گیگ'")
+        self.assertIsNotNone(plan, [t for _, t, _ in tg.messages])
+        self.assertEqual(plan["price"], 60000)
+
+
 if __name__ == "__main__":
     unittest.main()

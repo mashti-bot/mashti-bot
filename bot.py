@@ -2116,7 +2116,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.4"
+VERSION = "3.6.5"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -9450,6 +9450,279 @@ class ShopBot:
                else "\nهنوز پلنی ندارید؛ اولین پلن را بسازید."),
             kb(rows))
 
+    # -- plan-add wizard: ask one question at a time -----------------------
+    # The one-line form («نام | گیگ | روز | قیمت») kept tripping admins
+    # up live (Hero vpn, 2026-12-17: «نه ببین بپرسه، چن گیگ، چند
+    # روزه، اینارو سوال کنه»). «➕ پلن جدید» now asks step by step:
+    # name -> kind -> GB/devices -> days -> price -> panel ->
+    # category -> (Redox protocol) -> confirm. The one-line parser
+    # stays for anyone who pastes a full line at the name step.
+    def plan_wizard_start(self, chat_id, tg_id):
+        return self._plan_wizard_ask(chat_id, tg_id, {}, "name")
+
+    def _plan_wizard_steps(self, draft):
+        steps = ["name", "kind", "amount", "days", "price", "panel",
+                 "category"]
+        panel = self.panel_row(draft.get("panel_id")) \
+            if draft.get("panel_id") else None
+        if draft.get("kind") == "metered" and panel and \
+                (panel["type"] or "").lower() == "redox":
+            steps.append("proto")
+        steps.append("confirm")
+        return steps
+
+    def _plan_wizard_ask(self, chat_id, tg_id, draft, step, error=None):
+        self.db.set_state(tg_id, "adm_plan_wizard",
+                          {"step": step, "draft": draft})
+        head = f"⚠️ {esc(error)}\n" if error else ""
+        cancel = [("❌ لغو", "adm_plan_wiz_cancel")]
+        kind = draft.get("kind") or "metered"
+        if step == "name":
+            text = ("➕ <b>پلن جدید</b>\n"
+                    "اسم پلن چیه؟\nمثال: <code>تانل</code>")
+            rows = [cancel]
+        elif step == "kind":
+            text = (f"پلن «{esc(draft.get('name', ''))}» چه نوعیه؟")
+            rows = [[("📦 حجمی", "adm_plan_wiz_kind:metered"),
+                     ("♾️ نامحدود", "adm_plan_wiz_kind:unlimited")],
+                    [("✈️ پروکسی تلگرام", "adm_plan_wiz_kind:proxy"),
+                     ("🌐 DNS", "adm_plan_wiz_kind:dns")],
+                    cancel]
+        elif step == "amount":
+            if kind == "unlimited":
+                text = "چند دستگاه؟\nمثال: <code>2</code>"
+            else:
+                text = "چند گیگ؟\nمثال: <code>10</code> یا <code>۱۰ گیگ</code>"
+            rows = [cancel]
+        elif step == "days":
+            text = ("چند روزه؟\nمثال: <code>30</code> یا "
+                    "<code>۱ ماه</code>")
+            rows = [cancel]
+        elif step == "price":
+            text = ("قیمتش چند تومان؟\nمثال: <code>60000</code> یا "
+                    "<code>۶۰ هزار تومان</code>")
+            rows = [cancel]
+        elif step == "panel":
+            text = "روی کدوم پنل ساخته بشه؟"
+            rows = []
+            for panel in self.db.all(
+                    "SELECT * FROM panels ORDER BY id LIMIT 20"):
+                health = ("⚪ تنظیم نشده"
+                          if not self.panel_is_configured(panel)
+                          else "✅" if panel["last_health_ok"]
+                          else "🚨" if panel["last_health_ok"] is not None
+                          else "❔")
+                rows.append([(
+                    f"{health} {panel_display_name(panel['name'], panel['type'])}",
+                    f"adm_plan_wiz_panel:{panel['id']}")])
+            rows.append(cancel)
+        elif step == "category":
+            text = ("دسته‌بندیش چیه؟\nاگه دسته خاصی نداره «عمومی» "
+                    "رو بزن، یا اسم دسته رو بنویس.")
+            rows = [[("عمومی", "adm_plan_wiz_cat_default")], cancel]
+        elif step == "proto":
+            text = "پروتکل ردوکس کدوم باشه؟"
+            rows = [[("همه", "adm_plan_wiz_proto:both"),
+                     ("Xray", "adm_plan_wiz_proto:xray")],
+                    [("WireGuard", "adm_plan_wiz_proto:wireguard"),
+                     ("OpenVPN", "adm_plan_wiz_proto:openvpn")],
+                    cancel]
+        else:  # confirm
+            panel = self.panel_row(draft.get("panel_id"))
+            amount = (f"{self.num(draft.get('devices') or 1)} دستگاه"
+                      if kind == "unlimited" else
+                      f"{draft.get('gb') or 0:g} گیگ")
+            text = ("پلن رو با این مشخصات بسازم؟\n"
+                    f"نام: <b>{esc(draft.get('name', ''))}</b>\n"
+                    f"نوع: {PLAN_KIND_ICON[kind]} {PLAN_KIND_FA[kind]}\n"
+                    f"حجم/دستگاه: {amount}\n"
+                    f"مدت: {self.num(draft.get('days') or 0)} روز\n"
+                    f"قیمت: {self.money(draft.get('price') or 0)}\n"
+                    f"دسته: {esc(draft.get('category') or 'عمومی')}\n"
+                    "پنل: " + esc(panel_display_name(
+                        panel["name"], panel["type"]) if panel else "؟"))
+            if draft.get("proto") and draft["proto"] != "both":
+                text += f"\nپروتکل: {esc(draft['proto'])}"
+            rows = [[("✅ ساخت پلن", "adm_plan_wiz_confirm", "success")],
+                    [("🔄 از اول", "adm_plan_add"),
+                     ("❌ لغو", "adm_plan_wiz_cancel")]]
+        self.tg.send_message(chat_id, head + text, kb(rows))
+
+    def _plan_wizard_advance(self, chat_id, tg_id, draft, step):
+        steps = self._plan_wizard_steps(draft)
+        idx = steps.index(step) if step in steps else -1
+        nxt = steps[idx + 1] if 0 <= idx < len(steps) - 1 else "confirm"
+        return self._plan_wizard_ask(chat_id, tg_id, draft, nxt)
+
+    def plan_wizard_text(self, chat_id, user, text, data):
+        tg_id = user["tg_id"]
+        step = data.get("step") or "name"
+        draft = dict(data.get("draft") or {})
+        value = normalize_digits(text.strip())
+        if value in ("لغو", "cancel", "/cancel"):
+            self.db.set_state(tg_id, "")
+            self.tg.send_message(chat_id, "ساخت پلن لغو شد.")
+            return self.admin_plans(chat_id)
+        try:
+            if step == "name":
+                if "|" in text:
+                    # A pasted one-line form still works.
+                    return self.handle_admin_state(
+                        chat_id, user, text, "adm_plan_add", {})
+                if not value or len(value) > 40:
+                    raise ValueError("اسم پلن رو بنویس (حداکثر ۴۰ حرف).")
+                draft["name"] = value
+            elif step == "kind":
+                kind = plan_kind_token(value)
+                if not kind:
+                    raise ValueError(
+                        "یکی از دکمه‌ها رو بزن: حجمی، نامحدود، "
+                        "پروکسی یا DNS.")
+                draft["kind"] = kind
+            elif step == "amount":
+                if draft.get("kind") == "unlimited":
+                    devices = parse_amount(value, "number")
+                    if devices != int(devices) or \
+                            not 1 <= int(devices) <= 10:
+                        raise ValueError(
+                            "تعداد دستگاه باید بین ۱ تا ۱۰ باشه.")
+                    draft["devices"] = int(devices)
+                    draft["gb"] = 0
+                else:
+                    gb = parse_amount(value, "gb")
+                    if not 0 < gb <= 1000:
+                        raise ValueError(
+                            "حجم باید بیشتر از صفر و حداکثر "
+                            "۱۰۰۰ گیگ باشه.")
+                    draft["gb"] = gb
+                    draft["devices"] = 1
+            elif step == "days":
+                days = int(parse_amount(value, "days"))
+                if not 1 <= days <= 3650:
+                    raise ValueError("مدت باید بین ۱ تا ۳۶۵۰ روز باشه.")
+                draft["days"] = days
+            elif step == "price":
+                price = int(parse_amount(value, "price"))
+                if price < 0:
+                    raise ValueError("قیمت نمی‌تونه منفی باشه.")
+                draft["price"] = price
+            elif step == "panel":
+                panel_id = int(parse_amount(value, "number"))
+                return self._plan_wizard_set_panel(
+                    chat_id, tg_id, draft, panel_id)
+            elif step == "category":
+                category = "عمومی" if value in ("-", "عمومی") else value
+                if not category or len(category) > 40:
+                    raise ValueError("اسم دسته حداکثر ۴۰ حرفه.")
+                draft["category"] = category
+            elif step == "proto":
+                proto = PLAN_PROTO_ALIASES.get(value.lower())
+                if not proto:
+                    raise ValueError(
+                        "یکی از دکمه‌های پروتکل رو بزن.")
+                draft["proto"] = proto
+            elif step == "confirm":
+                if value in ("بله", "تأیید", "تایید", "ساخت", "بساز"):
+                    return self._plan_wizard_confirm(
+                        chat_id, tg_id, draft)
+                raise ValueError(
+                    "برای ساخت دکمه «✅ ساخت پلن» رو بزن، "
+                    "یا «لغو» بنویس.")
+            else:
+                return self.plan_wizard_start(chat_id, tg_id)
+        except ValueError as e:
+            return self._plan_wizard_ask(
+                chat_id, tg_id, draft, step, error=str(e))
+        return self._plan_wizard_advance(chat_id, tg_id, draft, step)
+
+    def _plan_wizard_set_panel(self, chat_id, tg_id, draft, panel_id):
+        panel = self.panel_row(panel_id)
+        if not panel:
+            return self._plan_wizard_ask(
+                chat_id, tg_id, draft, "panel",
+                error="این پنل وجود نداره؛ یکی از دکمه‌ها رو بزن.")
+        error = self.validate_plan_kind_panel(
+            draft.get("kind") or "metered", panel_id)
+        if error:
+            return self._plan_wizard_ask(
+                chat_id, tg_id, draft, "panel", error=error)
+        draft["panel_id"] = panel_id
+        return self._plan_wizard_advance(chat_id, tg_id, draft, "panel")
+
+    def _plan_wizard_confirm(self, chat_id, tg_id, draft):
+        kind = draft.get("kind") or "metered"
+        gb = 0 if kind == "unlimited" else float(draft.get("gb") or 0)
+        devices = int(draft.get("devices") or 1)
+        proto = draft.get("proto") or "both"
+        error = None
+        if not draft.get("name") or not draft.get("panel_id"):
+            error = "مشخصات پلن کامل نیست؛ از اول شروع کن."
+        else:
+            error = self.validate_plan_values(
+                kind, gb, draft.get("days") or 0,
+                draft.get("price") or 0, devices,
+                draft["panel_id"], None, proto=proto)
+        if error:
+            return self._plan_wizard_ask(
+                chat_id, tg_id, draft, "panel", error=error)
+        self.db.run(
+            "INSERT INTO plans(name,gb,days,price,category,panel_id,"
+            "price_usd,sort,kind,devices,proto) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (draft["name"], gb, int(draft["days"]),
+             int(draft["price"]), draft.get("category") or "عمومی",
+             int(draft["panel_id"]), None, 0, kind, devices, proto))
+        self.db.audit(tg_id, "plan_add",
+                      f"{draft['name']} kind={kind} wizard=1")
+        self.db.set_state(tg_id, "")
+        self.tg.send_message(
+            chat_id,
+            f"✅ پلن «{esc(draft['name'])}» ساخته شد.")
+        return self.admin_plans(chat_id)
+
+    def plan_wizard_callback(self, chat_id, user, action, parts):
+        tg_id = user["tg_id"]
+        if action == "adm_plan_wiz_cancel":
+            self.db.set_state(tg_id, "")
+            self.tg.send_message(chat_id, "ساخت پلن لغو شد.")
+            return self.admin_plans(chat_id)
+        data = self.db.state_data(user)
+        draft = dict(data.get("draft") or {})
+        if user["state"] != "adm_plan_wizard" or not draft:
+            self.tg.send_message(
+                chat_id, "این فرم دیگه فعال نیست؛ از اول شروع کن.")
+            return self.plan_wizard_start(chat_id, tg_id)
+        if action == "adm_plan_wiz_kind":
+            kind = parts[1] if len(parts) > 1 else ""
+            if kind not in PLAN_KINDS:
+                return self._plan_wizard_ask(
+                    chat_id, tg_id, draft, "kind",
+                    error="نوع پلن معتبر نیست.")
+            draft["kind"] = kind
+            return self._plan_wizard_advance(
+                chat_id, tg_id, draft, "kind")
+        if action == "adm_plan_wiz_panel":
+            panel_id = int(parts[1]) if len(parts) > 1 and \
+                parts[1].isdigit() else 0
+            return self._plan_wizard_set_panel(
+                chat_id, tg_id, draft, panel_id)
+        if action == "adm_plan_wiz_cat_default":
+            draft["category"] = "عمومی"
+            return self._plan_wizard_advance(
+                chat_id, tg_id, draft, "category")
+        if action == "adm_plan_wiz_proto":
+            proto = parts[1] if len(parts) > 1 else ""
+            if proto not in PLAN_PROTOS:
+                return self._plan_wizard_ask(
+                    chat_id, tg_id, draft, "proto",
+                    error="پروتکل معتبر نیست.")
+            draft["proto"] = proto
+            return self._plan_wizard_advance(
+                chat_id, tg_id, draft, "proto")
+        if action == "adm_plan_wiz_confirm":
+            return self._plan_wizard_confirm(chat_id, tg_id, draft)
+        return self.admin_plans(chat_id)
+
     def admin_panels(self, chat_id, page=0):
         panels = self.db.all("SELECT * FROM panels ORDER BY id")
         items, page, pages = paginate(panels, page)
@@ -11400,6 +11673,8 @@ class ShopBot:
                 delete(chat_id, msg["message_id"])
         if state == "adm_cpw":
             return self._cpw_handle_text(chat_id, user, text, data, msg)
+        if state == "adm_plan_wizard":
+            return self.plan_wizard_text(chat_id, user, text, data)
         if state != "adm_panel_add_step":
             self.db.set_state(tg_id, "")
         if state == "adm_add_user":
@@ -12178,7 +12453,7 @@ class ShopBot:
                  ("builder_renew_confirm", "builder_transfer_confirm",
                   "adm_builder_broadcast_confirm", "adm_sms_do",
                   "wallet_transfer_confirm") and
-                 not action.startswith("adm_cpw")):
+                 not action.startswith(("adm_cpw", "adm_plan_wiz"))):
             if (user["state"] or "") not in ("", "discount_ready"):
                 self.db.set_state(tg_id, "")
                 user = self.db.one("SELECT * FROM users WHERE tg_id=?",
@@ -12706,6 +12981,8 @@ class ShopBot:
         tg_id = user["tg_id"]
         if action.startswith("adm_cpw"):
             return self._cpw_callback(chat_id, user, action, parts)
+        if action.startswith("adm_plan_wiz"):
+            return self.plan_wizard_callback(chat_id, user, action, parts)
         if action == "admin":
             return self.show_admin(chat_id, user)
         if action.startswith("adm_sec_"):
@@ -12998,25 +13275,9 @@ class ShopBot:
             self.db.audit(tg_id, "plan_deleted", f"plan={parts[1]}")
             return self.admin_plans(chat_id)
         if action == "adm_plan_add":
-            self.db.set_state(tg_id, "adm_plan_add")
-            self.tg.send_message(
-                chat_id,
-                "قالب پلن جدید:\n"
-                "مثال آماده: <code>تانل 10 گیگ | حجمی | 10 گیگ | "
-                "30 روز | 60000 تومان</code>\n"
-                "📦 حجمی: <code>نام | گیگ | روز | قیمت | دسته | "
-                "شماره پنل</code> — پروتکل ردوکس اختیاری در انتهای "
-                "قالب کامل: <code>نام | گیگ | روز | قیمت | دسته | "
-                "پنل | دلار | ترتیب | xray</code> "
-                "(xray/wireguard/openvpn/both)\n"
-                "♾️ نامحدود (فقط ردوکس): <code>نام | unlimited | "
-                "تعداد دستگاه | روز | قیمت | دسته | شماره پنل "
-                "ردوکس</code>\n"
-                "✈️ پروکسی تلگرام (فقط ردوکس): <code>نام | proxy | "
-                "گیگ | روز | قیمت | دسته | شماره پنل ردوکس</code>\n"
-                "🌐 DNS (فقط ردوکس): <code>نام | dns | گیگ | روز | "
-                "قیمت | دسته | شماره پنل ردوکس</code>")
-            return
+            # Step-by-step questions (name/kind/GB/days/price/panel),
+            # not the one-line form admins kept mistyping.
+            return self.plan_wizard_start(chat_id, tg_id)
         if action == "adm_panels":
             return self.admin_panels(
                 chat_id, int(parts[1]) if len(parts) > 1
