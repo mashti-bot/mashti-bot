@@ -299,6 +299,55 @@ class TestPlanUnits(FreshBotCase):
         self.assertEqual(plan["days"], 30)
         self.assertEqual(plan["price"], 50000)
 
+    def test_plan_add_kind_after_name_volume(self):
+        # Hero vpn live 2026-12-17, exact screenshot input: name
+        # with volume, then «حجمی», then volume/days/price again.
+        # The positional parser read «حجمی» as days and rejected it.
+        shop, tg = self.fresh_shop()
+        admin = shop.db.ensure_user(ADMIN)
+        shop.handle_admin_state(
+            ADMIN, admin,
+            "تانل | ۱۰ گیگ | حجمی | ۱۰ گیگ | ۳۰ روز | ۶۰۰۰۰ تومان",
+            "adm_plan_add", {})
+        plan = shop.db.one(
+            "SELECT * FROM plans WHERE name='تانل 10 گیگ'")
+        self.assertIsNotNone(plan, [t for _, t, _ in tg.messages])
+        self.assertEqual(plan["kind"], "metered")
+        self.assertEqual(plan["gb"], 10)
+        self.assertEqual(plan["days"], 30)
+        self.assertEqual(plan["price"], 60000)
+
+    def test_plan_add_amount_before_kind_without_duplicate(self):
+        shop, tg = self.fresh_shop()
+        admin = shop.db.ensure_user(ADMIN)
+        shop.handle_admin_state(
+            ADMIN, admin,
+            "تانل | 10 گیگ | حجمی | 30 روز | 60000 تومان",
+            "adm_plan_add", {})
+        plan = shop.db.one("SELECT * FROM plans WHERE name='تانل'")
+        self.assertIsNotNone(plan, [t for _, t, _ in tg.messages])
+        self.assertEqual(plan["gb"], 10)
+        self.assertEqual(plan["days"], 30)
+        self.assertEqual(plan["price"], 60000)
+
+    def test_normalize_plan_add_parts_variants(self):
+        n = botmod.normalize_plan_add_parts
+        self.assertEqual(
+            n(["تانل", "پلن حجمی", "10 گیگ", "30 روز"]),
+            ["تانل", "metered", "10 گیگ", "30 روز"])
+        self.assertEqual(
+            n(["تانل", "نوع: حجمی", "10 گیگ", "30 روز"]),
+            ["تانل", "metered", "10 گیگ", "30 روز"])
+        # Legacy positional form is untouched.
+        self.assertEqual(
+            n(["پلن", "10", "30", "50000", "عمومی", "1"]),
+            ["پلن", "10", "30", "50000", "عمومی", "1"])
+        # A category literally named «حجمی» late in the form is
+        # not mistaken for the kind field.
+        self.assertEqual(
+            n(["پلن", "10", "30", "50000", "حجمی", "1"]),
+            ["پلن", "10", "30", "50000", "حجمی", "1"])
+
 
 if __name__ == "__main__":
     unittest.main()

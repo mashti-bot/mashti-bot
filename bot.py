@@ -1806,6 +1806,46 @@ PLAN_KIND_ALIASES = {
     "dns": "dns", "دی‌ان‌اس": "dns", "دی ان اس": "dns"}
 
 
+def plan_kind_token(part):
+    """Canonical plan kind for one form field, or None.
+
+    Accepts the bare kind («حجمی») and the way admins actually type
+    it («پلن حجمی», «نوع: حجمی»)."""
+    text = str(part or "").strip().lower().replace("‌", " ")
+    text = re.sub(r"\s+", " ", text).strip(" :：()[]")
+    text = re.sub(r"^(?:پلن|نوع(?:\s+پلن)?)\s*[:：]?\s*", "", text)
+    aliases = {k.replace("‌", " "): v
+               for k, v in PLAN_KIND_ALIASES.items()}
+    return aliases.get(text)
+
+
+def normalize_plan_add_parts(parts):
+    """Reorder a plan-add form into name | kind | amount | days | …
+
+    Live on Hero vpn (2026-12-17) the admin typed the plan name
+    with its volume, then the kind, then the volume again:
+    «تانل | 10 گیگ | حجمی | 10 گیگ | 30 روز | 60000 تومان» and
+    the positional parser read «حجمی» as the days field. The kind
+    may sit in field 2 or 3; fields before it are the plan name
+    («تانل 10 گیگ»). When the amount is only before the kind and
+    the days follow it («تانل | 10 گیگ | حجمی | 30 روز | …») the
+    amount moves after the kind instead of into the name."""
+    parts = [str(p).strip() for p in parts]
+    kind_idx = next((i for i, p in enumerate(parts)
+                     if plan_kind_token(p)), None)
+    if kind_idx is None or kind_idx == 0 or kind_idx > 3:
+        return parts
+    kind = plan_kind_token(parts[kind_idx])
+    if kind_idx == 1:
+        return [parts[0], kind] + parts[2:]
+    pre, post = parts[:kind_idx], parts[kind_idx + 1:]
+    if post and re.search(r"روز|ماه|هفته|day|month|week",
+                          post[0].lower()) and re.search(
+            r"گیگ|مگ|دستگاه|gb|mb|device", pre[-1].lower()):
+        return [" ".join(pre[:-1]).strip(), kind, pre[-1]] + post
+    return [" ".join(pre).strip(), kind] + post
+
+
 def _row_get(row, key, default=None):
     try:
         return row[key] if row is not None and key in row.keys() else default
@@ -2076,7 +2116,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.3"
+VERSION = "3.6.4"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -11440,7 +11480,8 @@ class ShopBot:
             #   category | panel_id | price_usd | sort
             # kind: metered/حجمی, unlimited/نامحدود, proxy/پروکسی,
             #   dns (Redox only, like proxy format)
-            parts = [p.strip() for p in normalize_digits(text).split("|")]
+            parts = normalize_plan_add_parts(
+                [p.strip() for p in normalize_digits(text).split("|")])
             kind_alias = PLAN_KIND_ALIASES
             try:
                 name = parts[0]
@@ -11498,6 +11539,8 @@ class ShopBot:
                 self.tg.send_message(
                     chat_id,
                     f"⚠️ {esc(msg)}\n" +
+                    "مثال آماده: <code>تانل 10 گیگ | حجمی | 10 گیگ | "
+                    "30 روز | 60000 تومان</code>\n"
                     "قالب پلن حجمی: نام | گیگ | روز | قیمت | دسته | "
                     "شماره پنل | قیمت دلاری | ترتیب | پروتکل ردوکس "
                     "(both/xray/wireguard/openvpn، اختیاری)\n"
@@ -12959,6 +13002,8 @@ class ShopBot:
             self.tg.send_message(
                 chat_id,
                 "قالب پلن جدید:\n"
+                "مثال آماده: <code>تانل 10 گیگ | حجمی | 10 گیگ | "
+                "30 روز | 60000 تومان</code>\n"
                 "📦 حجمی: <code>نام | گیگ | روز | قیمت | دسته | "
                 "شماره پنل</code> — پروتکل ردوکس اختیاری در انتهای "
                 "قالب کامل: <code>نام | گیگ | روز | قیمت | دسته | "
