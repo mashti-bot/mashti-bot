@@ -567,7 +567,25 @@ class MarzbanFamilyDriver(BaseDriver):
         status, body, _ = self.http(method, path,
                                     headers=self._auth_headers(),
                                     json_body=json_body)
-        if status == 401 and not self._stored_token:
+        if status in (401, 403) and self._stored_token:
+            # A stale/invalid saved token (or API key) must not block
+            # a panel whose username/password are correct: the saved
+            # token used to win over login forever, so the panel
+            # answered 403 even with right credentials (insanvpn /
+            # subs.henlo.ir screenshot, 2026-12-18). Drop it and fall
+            # back to username/password login once.
+            if self.cfg.secret("USERNAME") and self.cfg.secret("PASSWORD"):
+                self._stored_token = None
+                self._token = None
+                try:
+                    status, body, _ = self.http(
+                        method, path, headers=self._auth_headers(),
+                        json_body=json_body)
+                except PanelError:
+                    # Login fallback failed too: keep the original
+                    # auth-rejected answer, not the login endpoint's.
+                    pass
+        elif status == 401 and not self._stored_token:
             self._token = None
             status, body, _ = self.http(method, path,
                                         headers=self._auth_headers(),
