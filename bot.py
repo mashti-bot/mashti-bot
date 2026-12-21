@@ -957,6 +957,7 @@ MENU_TOGGLE_SETTING = {bid: key for bid, _, key in BUILTIN_MAIN_BUTTONS if key}
 # Built-ins that additionally depend on a feature switch.
 MENU_FEATURE_SETTING = {"test": "test_enabled",
                         "custom_plan": "custom_plan_enabled",
+                        "referral": "referral_enabled",
                         "wheel": "wheel_enabled"}
 
 
@@ -1339,7 +1340,8 @@ DEFAULT_SETTINGS = {
     "test_gb": "1",
     "test_days": "1",
     "extra_price_per_gb": "8000",       # تومان
-    "referral_reward_toman": "0",       # 0 = disabled
+    "referral_enabled": "1",
+    "referral_reward_toman": "0",       # 0 = no reward
     "report_channel_id": "",            # optional trust channel
     "currency_mode": "toman",           # toman | usd (dynamic pricing)
     "usd_rate_toman": "90000",
@@ -1535,7 +1537,8 @@ SETTING_DEFS = {
     "custom_tier2_discount_percent": ("دلخواه: تخفیف ۲٪", "sales", "percent"),
     "first_purchase_discount_percent": ("تخفیف خرید اول", "sales", "percent"),
     "cashback_percent": ("بازگشت نقدی", "sales", "percent"),
-    "referral_reward_toman": ("پاداش معرفی", "sales", "int"),
+    "referral_enabled": ("👥 زیرمجموعه‌گیری", "sales", "toggle"),
+    "referral_reward_toman": ("پاداش معرفی (تومان)", "sales", "int"),
     "wheel_enabled": ("گردونه شانس", "sales", "toggle"),
     "wheel_prizes_toman": ("جایزه گردونه", "sales", "csv_ints"),
     "currency_mode": ("قیمت (تومان/دلار)", "sales", "choice:toman,usd"),
@@ -1747,9 +1750,20 @@ def validate_setting(key, raw):
         return True, ",".join(str(int(p)) for p in parts), ""
     if kind in ("int", "percent"):
         cleaned = text.replace(",", "").replace("٬", "")
-        if not re.fullmatch(r"-?\d+", cleaned):
-            return False, "", "عدد صحیح بفرستید."
-        value = int(cleaned)
+        if re.fullmatch(r"-?\d+", cleaned):
+            value = int(cleaned)
+        elif kind == "int":
+            # «5000 تومان» / «۵ هزار» / «1 میلیون» must work in
+            # settings too (referral reward could not be set).
+            try:
+                value = int(round(parse_amount(text, "price")))
+            except ValueError:
+                return False, "", "عدد صحیح بفرستید. مثال: 5000 یا ۵ هزار تومان"
+        else:
+            cleaned = cleaned.replace("٪", "").replace("%", "").strip()
+            if not re.fullmatch(r"-?\d+", cleaned):
+                return False, "", "عدد صحیح بفرستید."
+            value = int(cleaned)
         if kind == "percent" and not 0 <= value <= 100:
             return False, "", "درصد باید بین ۰ تا ۱۰۰ باشد."
         if key in ("usd_rate_toman",) and value <= 0:
@@ -2116,7 +2130,7 @@ gateway_drivers = _LazyModule("gateways")
 
 PROJECT_NAME = "MashtiBot"
 PROJECT_NAME_FA = "مشتی بات"
-VERSION = "3.6.6"
+VERSION = "3.6.7"
 # Copyright (C) 2026 Taha Khosravi — GPL-3.0, see LICENSE.
 
 # UI text structure: Persian primary; English keys ready for phase-2
@@ -3838,7 +3852,8 @@ class ShopBot:
         # Referral reward on first completed purchase.
         if order["kind"] in ("buy", "admin_create") and order["amount"] > 0:
             user = self.db.one("SELECT * FROM users WHERE tg_id=?", (order["tg_id"],))
-            reward = int(self.db.setting("referral_reward_toman", "0") or 0)
+            reward = int(self.db.setting("referral_reward_toman", "0") or 0) \
+                if self.db.setting("referral_enabled", "1") == "1" else 0
             if user and user["referred_by"] and not user["referral_rewarded"] and reward:
                 cur = self.db.conn.execute(
                     "UPDATE users SET referral_rewarded=1 WHERE tg_id=? "
@@ -8808,7 +8823,7 @@ class ShopBot:
                  ("📝 متن‌ها", "adm_settings_group:texts")]]),
             "system": ("🔧 سیستم", [
                 [("➕ افزودن پنل", "adm_panel_add_choose")],
-                [("🗄 بکاپ", "adm_backup"), ("♻️ بازیابی بکاپ", "adm_restore")],
+                [("🗄 گرفتن بکاپ", "adm_backup"), ("♻️ وارد کردن بکاپ", "adm_restore")],
                 [("🩺 سلامت سیستم", "adm_health"),
                  ("🆕 نسخه جدید", "adm_update_check")],
                 [("👑 ادمین‌ها", "adm_admins"),
@@ -11350,7 +11365,9 @@ class ShopBot:
                  for group, label in SETTING_GROUPS
                  if group != "builder" or self.builder_mode]
         items += [("🎨 چیدمان منو", "adm_menu_editor"),
-                  ("🎨 ظاهر و منو", "adm_sec_appearance")]
+                  ("🎨 ظاهر و منو", "adm_sec_appearance"),
+                  ("🗄 گرفتن بکاپ", "adm_backup"),
+                  ("♻️ وارد کردن بکاپ", "adm_restore")]
         rows = [items[i:i + 2] for i in range(0, len(items), 2)]
         rows.append([("🔙 داشبورد", "admin"), ("🏠 خانه", "home")])
         self.tg.send_message(
@@ -12845,6 +12862,11 @@ class ShopBot:
                                  kb([[("❌ لغو", "home")]]))
             return
         if action == "referral":
+            if self.db.setting("referral_enabled", "1") != "1":
+                self.tg.send_message(
+                    chat_id, "👥 زیرمجموعه‌گیری فعلاً غیرفعال است.",
+                    kb([[("🏠 خانه", "home")]]))
+                return
             reward = int(self.db.setting("referral_reward_toman", "0") or 0)
             self.tg.send_message(
                 chat_id,
