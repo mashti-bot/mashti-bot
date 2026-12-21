@@ -17,7 +17,7 @@
 #    /opt/mashti-bot با کاربر جدا mashti). اگر unzip نیست اول:
 #    sudo apt-get update && sudo apt-get install -y unzip   # دبیان/اوبونتو
 #    sudo dnf install -y unzip                              # RHEL/راکی/آلما/فدورا
-unzip mashti-bot-3.6.7.zip && cd mashti-bot
+unzip mashti-bot-3.6.8.zip && cd mashti-bot
 ./install.sh        # بدون sudo هم خودش با sudo دوباره اجرا می‌شود
 # یا صریح با root:
 sudo ./install.sh
@@ -39,8 +39,8 @@ sudo ./install.sh
 نصب از زیپ یا گیت، بدون استخراج دستی:
 
 ```bash
-./install.sh --zip mashti-bot-3.6.7.zip
-./install.sh --zip https://example.com/mashti-bot-3.6.7.zip   # فقط https، سلامت زیپ بررسی می‌شود
+./install.sh --zip mashti-bot-3.6.8.zip
+./install.sh --zip https://example.com/mashti-bot-3.6.8.zip   # فقط https، سلامت زیپ بررسی می‌شود
 ./install.sh --git https://github.com/USER/mashti-bot.git
 ```
 
@@ -56,7 +56,7 @@ BOT_TOKEN='123456789:AA...' ADMIN_IDS='123456789' BRAND_NAME='فروشگاه م�
 ./install.sh status      # وضعیت اجرا و نسخه
 ./install.sh restart     # راه‌اندازی دوباره
 ./install.sh stop        # توقف (در حالت shared کرون نگهبان هم برداشته می‌شود)
-./install.sh update --zip mashti-bot-3.6.7.zip   # ارتقا؛ .env و دیتابیس و tenants حفظ و بکاپ گرفته می‌شوند
+./install.sh update --zip mashti-bot-3.6.8.zip   # ارتقا؛ .env و دیتابیس و tenants حفظ و بکاپ گرفته می‌شوند
 ./install.sh uninstall           # حذف برنامه؛ .env و دیتابیس حفظ می‌شوند
 ./install.sh uninstall --purge   # حذف کامل با تأیید
 ./install.sh --help              # راهنمای کامل فارسی
@@ -128,7 +128,7 @@ cd /home/USER/mashti-bot && /usr/bin/python3 bot.py --cron >> bot.log 2>&1
 
 ```bash
 sudo apt-get update && sudo apt-get install -y unzip
-unzip mashti-bot-3.6.7.zip && cd mashti-bot
+unzip mashti-bot-3.6.8.zip && cd mashti-bot
 ./install.sh
 ```
 
@@ -136,7 +136,7 @@ unzip mashti-bot-3.6.7.zip && cd mashti-bot
 
 ```bash
 sudo dnf install -y unzip
-unzip mashti-bot-3.6.7.zip && cd mashti-bot
+unzip mashti-bot-3.6.8.zip && cd mashti-bot
 ./install.sh
 ```
 
@@ -149,7 +149,7 @@ journalctl -u mashti-bot -f
 ./install.sh status        # یا از پوشه نصب: status | restart | stop | update | uninstall
 ```
 
-ارتقا روی VPS: `./install.sh update --zip mashti-bot-3.6.7.zip` — سرویس متوقف، از `.env` و دیتابیس بکاپ گرفته، فایل‌ها جایگزین و سرویس دوباره شروع می‌شود؛ اگر بررسی راه‌اندازی یا شروع سرویس نسخه جدید شکست بخورد، خودکار به نسخه قبلی (کد + دیتابیس + یونیت) برمی‌گردد.
+ارتقا روی VPS: `./install.sh update --zip mashti-bot-3.6.8.zip` — سرویس متوقف، از `.env` و دیتابیس بکاپ گرفته، فایل‌ها جایگزین و سرویس دوباره شروع می‌شود؛ اگر بررسی راه‌اندازی یا شروع سرویس نسخه جدید شکست بخورد، خودکار به نسخه قبلی (کد + دیتابیس + یونیت) برمی‌گردد.
 
 نصب دستی یونیت (اگر اسکریپت را نمی‌خواهید)؛ فایل‌ها را در `/opt/mashti-bot` بگذارید، `.env` را با دسترسی 600 بسازید و:
 

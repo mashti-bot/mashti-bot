@@ -542,26 +542,64 @@ class MarzbanFamilyDriver(BaseDriver):
     def _token_value(self):
         if self._token:
             return self._token
-        form = {"username": self.cfg.secret("USERNAME"),
-                "password": self.cfg.secret("PASSWORD"),
+        username = (self.cfg.secret("USERNAME") or "").strip()
+        password = (self.cfg.secret("PASSWORD") or "").strip()
+        form = {"username": username, "password": password,
                 "grant_type": "password"}
-        status, body, _ = self.http("POST", self.auth_path, form_body=form)
-        if status == 405 and self.base.startswith("http://"):
-            # http base that redirects to https: urllib turns the
-            # redirected POST into a GET, and the token endpoint
-            # answers GET with 405. Retry once over https directly.
-            https_base = "https://" + self.base[len("http://"):]
-            status, body, _ = self.http(
-                "POST", https_base + self.auth_path, form_body=form)
-            if status == 200:
-                self.base = https_base
-        token = body.get("access_token") if isinstance(body, dict) else None
-        if status != 200 or not token:
-            raise PanelError(
-                f"{self.type} auth failed (HTTP {status}) — " +
-                http_error_fa(status, body, "پنل"))
-        self._token = token
-        return token
+        # PasarGuard builds differ: some take form login at
+        # /api/admin/token, newer/other builds JSON or the plural
+        # /api/admins/token. A panel that 404/405/422s the first
+        # shape used to be rejected outright («بعضی پنل‌های
+        # پاسارگاد رو قبول نمی‌کنه», 2026-12-21); try each shape
+        # until one returns a token. Wrong credentials (401/403)
+        # stop immediately — no credential guessing.
+        attempts = []
+        for path in (self.auth_path, "/api/admins/token"):
+            if path not in [a[0] for a in attempts]:
+                attempts.append((path, "form"))
+                attempts.append((path, "json"))
+        status, body = 0, {}
+        first_status, first_body = 0, {}
+        for path, shape in attempts:
+            if shape == "form":
+                status, body, _ = self.http("POST", path, form_body=form)
+            else:
+                status, body, _ = self.http(
+                    "POST", path,
+                    json_body={"username": username,
+                               "password": password})
+            if status == 405 and self.base.startswith("http://"):
+                https_base = "https://" + self.base[len("http://"):]
+                if shape == "form":
+                    status, body, _ = self.http(
+                        "POST", https_base + path, form_body=form)
+                else:
+                    status, body, _ = self.http(
+                        "POST", https_base + path,
+                        json_body={"username": username,
+                                   "password": password})
+                if status == 200:
+                    self.base = https_base
+            token = None
+            if isinstance(body, dict):
+                token = (body.get("access_token") or body.get("token")
+                         or (body.get("data") or {}).get("access_token")
+                         if isinstance(body.get("data"), dict)
+                         else body.get("access_token") or body.get("token"))
+            if status == 200 and token:
+                self._token = token
+                return token
+            if not first_status:
+                first_status, first_body = status, body
+            if status in (401, 403):
+                break
+        if status == 404 and first_status not in (0, 404):
+            # Later fallback paths 404ing must not mask the real
+            # first answer (e.g. 405 = dashboard URL as base).
+            status, body = first_status, first_body
+        raise PanelError(
+            f"{self.type} auth failed (HTTP {status}) — " +
+            http_error_fa(status, body, "پنل"))
 
     def _call(self, method, path, json_body=None):
         status, body, _ = self.http(method, path,
@@ -595,12 +633,16 @@ class MarzbanFamilyDriver(BaseDriver):
     def test_connection(self):
         try:
             # Identity endpoint first: proves base_url + credentials.
-            status, body = self._call("GET", "/api/admin")
-            if status == 200 and isinstance(body, dict):
-                who = body.get("username") or ""
-                return True, "ok" + (f" (ادمین پنل: {who})" if who else "")
-            if status in (401, 403):
-                return False, http_error_fa(status, body)
+            for identity in ("/api/admin", "/api/admin/me",
+                             "/api/admins/me", "/api/groups"):
+                status, body = self._call("GET", identity)
+                if status == 200 and isinstance(body, (dict, list)):
+                    who = body.get("username") or "" \
+                        if isinstance(body, dict) else ""
+                    return True, "ok" + (f" (ادمین پنل: {who})"
+                                         if who else "")
+                if status in (401, 403):
+                    return False, http_error_fa(status, body)
             # Builds without /api/admin: a user-not-found 404 from the
             # real user endpoint still proves auth + API path; a
             # generic 404 (wrong base_url) does not.
@@ -641,8 +683,12 @@ class MarzbanFamilyDriver(BaseDriver):
         return payload
 
     def create_service(self, username, gb, days, note=""):
-        status, body = self._call("POST", "/api/user",
-                                  self._create_payload(username, gb, days, note))
+        payload = self._create_payload(username, gb, days, note)
+        status, body = self._call("POST", "/api/user", payload)
+        if status in (404, 405):
+            # Newer PasarGuard builds create at plural /api/users;
+            # 404/405 means nothing was created, so retry is safe.
+            status, body = self._call("POST", "/api/users", payload)
         if status not in (200, 201) or not isinstance(body, dict):
             raise PanelError(f"{self.type} create failed (HTTP {status}): {str(body)[:200]}")
         return self._info(body, username)
